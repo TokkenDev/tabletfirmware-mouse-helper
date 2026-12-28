@@ -67,7 +67,8 @@ struct SharedState {
     target_h1: AtomicUsize,
     target_any: AtomicBool,
     device_ver: AtomicU64,
-    client_gen: AtomicU64,
+    next_client_id: AtomicU64,
+    stream_owner: AtomicU64,
     target_id: Mutex<String>,
     handle_map: Mutex<HashMap<usize, String>>,
     queue: Mutex<Vec<Sample>>,
@@ -501,24 +502,33 @@ fn sync_target_handles(tid: &str) {
 }
 
 fn ws_send_text(ws: &mut tungstenite::WebSocket<TcpStream>, text: String) -> bool {
-    match ws.send(Message::Text(text.into())) {
-        Ok(()) => true,
-        Err(WsError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-            for _ in 0..25 {
+    let mut msg = Message::Text(text.into());
+    for _ in 0..40 {
+        match ws.send(msg) {
+            Ok(()) => return true,
+            Err(WsError::WriteBufferFull(unsent)) => {
+                msg = unsent;
+                let _ = ws.flush();
                 thread::sleep(Duration::from_millis(1));
-                match ws.flush() {
-                    Ok(()) => return true,
-                    Err(WsError::Io(ref e2)) if e2.kind() == ErrorKind::WouldBlock => continue,
-                    Err(_) => return false,
-                }
             }
-            false
+            Err(WsError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(1));
+                    match ws.flush() {
+                        Ok(()) => return true,
+                        Err(WsError::Io(ref e2)) if e2.kind() == ErrorKind::WouldBlock => continue,
+                        Err(_) => return false,
+                    }
+                }
+                return false;
+            }
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    false
 }
 
-fn handle_client(stream: TcpStream, my_gen: u64) {
+fn handle_client(stream: TcpStream, client_id: u64) {
     let _ = stream.set_nodelay(true);
     let ws = accept_hdr(stream, |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
         if let Some(val) = req.headers().get("origin") {
@@ -554,10 +564,6 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
     let mut local_buf: Vec<Sample> = Vec::with_capacity(512);
 
     loop {
-        if st.client_gen.load(Ordering::Relaxed) != my_gen {
-            let _ = ws.close(None);
-            break;
-        }
         let mut closed = false;
         loop {
             match ws.read() {
@@ -578,13 +584,20 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
                         if let Ok(mut q) = st.queue.lock() {
                             q.clear();
                         }
+                        st.stream_owner.store(client_id, Ordering::Relaxed);
                         st.streaming.store(true, Ordering::Relaxed);
                         post_focus(true);
                     } else if cmd == "stop" {
-                        st.streaming.store(false, Ordering::Relaxed);
-                        post_focus(false);
-                        if let Ok(mut q) = st.queue.lock() {
-                            q.clear();
+                        if st
+                            .stream_owner
+                            .compare_exchange(client_id, 0, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            st.streaming.store(false, Ordering::Relaxed);
+                            post_focus(false);
+                            if let Ok(mut q) = st.queue.lock() {
+                                q.clear();
+                            }
                         }
                     }
                 }
@@ -611,15 +624,17 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
         if cur_ver != seen_ver {
             seen_ver = cur_ver;
             let list = enumerate_mice();
-            if let Ok(t) = st.target_id.lock() {
-                sync_target_handles(&t);
+            if st.stream_owner.load(Ordering::Relaxed) == client_id {
+                if let Ok(t) = st.target_id.lock() {
+                    sync_target_handles(&t);
+                }
             }
             if !ws_send_text(&mut ws, devices_json(&list)) {
                 break;
             }
         }
 
-        if st.streaming.load(Ordering::Relaxed) {
+        if st.streaming.load(Ordering::Relaxed) && st.stream_owner.load(Ordering::Relaxed) == client_id {
             local_buf.clear();
             if let Ok(mut q) = st.queue.lock() {
                 if !q.is_empty() {
@@ -631,7 +646,7 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
                     break;
                 }
             }
-        } else {
+        } else if !st.streaming.load(Ordering::Relaxed) {
             let act = st.last_active_handle.load(Ordering::Relaxed);
             let ready = last_active_sent
                 .map(|t| t.elapsed() >= Duration::from_millis(200))
@@ -654,7 +669,11 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
         thread::sleep(Duration::from_millis(4));
     }
 
-    if st.client_gen.load(Ordering::Relaxed) == my_gen {
+    if st
+        .stream_owner
+        .compare_exchange(client_id, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
         st.streaming.store(false, Ordering::Relaxed);
         post_focus(false);
         if let Ok(mut q) = st.queue.lock() {
@@ -685,7 +704,8 @@ fn main() {
         target_h1: AtomicUsize::new(0),
         target_any: AtomicBool::new(false),
         device_ver: AtomicU64::new(0),
-        client_gen: AtomicU64::new(0),
+        next_client_id: AtomicU64::new(0),
+        stream_owner: AtomicU64::new(0),
         target_id: Mutex::new(String::new()),
         handle_map: Mutex::new(HashMap::new()),
         queue: Mutex::new(Vec::with_capacity(1024)),
@@ -705,7 +725,7 @@ fn main() {
 
     for conn in listener.incoming() {
         if let Ok(stream) = conn {
-            let conn_id = state().client_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let conn_id = state().next_client_id.fetch_add(1, Ordering::Relaxed) + 1;
             thread::spawn(move || handle_client(stream, conn_id));
         }
     }
