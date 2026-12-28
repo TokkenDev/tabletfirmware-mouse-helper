@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::mem::{size_of, zeroed};
 use std::net::{TcpListener, TcpStream};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetAttributes, HidD_GetManufacturerString, HidD_GetProductString, HIDD_ATTRIBUTES,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+    CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -32,14 +32,14 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, LoadCursorW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-    HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_APP,
-    WM_CONTEXTMENU, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_APP, WM_CONTEXTMENU, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const BIND_ADDR: &str = "127.0.0.1:47291";
@@ -56,8 +56,8 @@ struct MouseDevice {
 
 struct Sample {
     t_us: u64,
-    dx: i32,
-    dy: i32,
+    x: i32,
+    y: i32,
 }
 
 struct SharedState {
@@ -66,6 +66,10 @@ struct SharedState {
     streaming: AtomicBool,
     input_hwnd: AtomicUsize,
     prev_fg: AtomicUsize,
+    fg_x: AtomicI32,
+    fg_y: AtomicI32,
+    fg_w: AtomicI32,
+    fg_h: AtomicI32,
     last_active_handle: AtomicUsize,
     target_h0: AtomicUsize,
     target_h1: AtomicUsize,
@@ -294,9 +298,9 @@ fn batch_json(samples: &[Sample]) -> String {
         }
         s.push_str(&p.t_us.to_string());
         s.push(',');
-        s.push_str(&p.dx.to_string());
+        s.push_str(&p.x.to_string());
         s.push(',');
-        s.push_str(&p.dy.to_string());
+        s.push_str(&p.y.to_string());
     }
     s.push_str("]}");
     s
@@ -309,9 +313,24 @@ unsafe fn force_foreground(hwnd: HWND) {
     let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
     let fg = GetForegroundWindow();
+    let mut rx = vx;
+    let mut ry = vy;
+    let mut rw = vw;
+    let mut rh = vh;
     if !fg.is_null() && fg != hwnd {
         state().prev_fg.store(fg as usize, Ordering::Relaxed);
+        let mut rect: RECT = zeroed();
+        if GetWindowRect(fg, &mut rect) != 0 {
+            rx = rect.left;
+            ry = rect.top;
+            rw = (rect.right - rect.left).max(1);
+            rh = (rect.bottom - rect.top).max(1);
+        }
     }
+    state().fg_x.store(rx, Ordering::Relaxed);
+    state().fg_y.store(ry, Ordering::Relaxed);
+    state().fg_w.store(rw, Ordering::Relaxed);
+    state().fg_h.store(rh, Ordering::Relaxed);
     let cur_tid = GetCurrentThreadId();
     let fg_tid = if !fg.is_null() && fg != hwnd {
         GetWindowThreadProcessId(fg, null_mut())
@@ -399,9 +418,19 @@ unsafe extern "system" fn wnd_proc(
                                     let t_us = (((now - st.qpc_start) as i128 * 1_000_000)
                                         / st.qpc_freq as i128)
                                         as u64;
+                                    let mut pt: POINT = zeroed();
+                                    GetCursorPos(&mut pt);
+                                    let fx = st.fg_x.load(Ordering::Relaxed);
+                                    let fy = st.fg_y.load(Ordering::Relaxed);
+                                    let fw = st.fg_w.load(Ordering::Relaxed).max(1);
+                                    let fh = st.fg_h.load(Ordering::Relaxed).max(1);
+                                    let x = (((pt.x - fx) as i64 * 10000) / fw as i64)
+                                        .clamp(0, 10000) as i32;
+                                    let y = (((pt.y - fy) as i64 * 10000) / fh as i64)
+                                        .clamp(0, 10000) as i32;
                                     if let Ok(mut q) = st.queue.lock() {
                                         if q.len() < MAX_QUEUE {
-                                            q.push(Sample { t_us, dx, dy });
+                                            q.push(Sample { t_us, x, y });
                                         }
                                     }
                                 }
@@ -725,6 +754,10 @@ fn main() {
         streaming: AtomicBool::new(false),
         input_hwnd: AtomicUsize::new(0),
         prev_fg: AtomicUsize::new(0),
+        fg_x: AtomicI32::new(0),
+        fg_y: AtomicI32::new(0),
+        fg_w: AtomicI32::new(1920),
+        fg_h: AtomicI32::new(1080),
         last_active_handle: AtomicUsize::new(0),
         target_h0: AtomicUsize::new(0),
         target_h1: AtomicUsize::new(0),
