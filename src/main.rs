@@ -33,9 +33,13 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetLayeredWindowAttributes, ShowWindow, LWA_ALPHA, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_INPUT,
-    WM_INPUT_DEVICE_CHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, LoadCursorW, PostMessageW,
+    RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_APP,
+    WM_CONTEXTMENU, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const BIND_ADDR: &str = "127.0.0.1:47291";
@@ -69,6 +73,7 @@ struct SharedState {
     device_ver: AtomicU64,
     next_client_id: AtomicU64,
     stream_owner: AtomicU64,
+    esc_pressed: AtomicBool,
     target_id: Mutex<String>,
     handle_map: Mutex<HashMap<usize, String>>,
     queue: Mutex<Vec<Sample>>,
@@ -298,15 +303,17 @@ fn batch_json(samples: &[Sample]) -> String {
 }
 
 unsafe fn force_foreground(hwnd: HWND) {
+    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
     let fg = GetForegroundWindow();
-    if fg == hwnd {
-        return;
-    }
-    if !fg.is_null() {
+    if !fg.is_null() && fg != hwnd {
         state().prev_fg.store(fg as usize, Ordering::Relaxed);
     }
     let cur_tid = GetCurrentThreadId();
-    let fg_tid = if !fg.is_null() {
+    let fg_tid = if !fg.is_null() && fg != hwnd {
         GetWindowThreadProcessId(fg, null_mut())
     } else {
         0
@@ -314,6 +321,7 @@ unsafe fn force_foreground(hwnd: HWND) {
     if fg_tid != 0 && fg_tid != cur_tid {
         AttachThreadInput(fg_tid, cur_tid, 1);
     }
+    SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
     ShowWindow(hwnd, SW_SHOW);
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
@@ -416,6 +424,14 @@ unsafe extern "system" fn wnd_proc(
             restore_foreground(hwnd);
             0
         }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_CONTEXTMENU => 0,
+        WM_KEYDOWN => {
+            if wparam == 0x1B && state().streaming.load(Ordering::Relaxed) {
+                state().esc_pressed.store(true, Ordering::Relaxed);
+                restore_foreground(hwnd);
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -430,6 +446,7 @@ fn spawn_input_thread() {
         let mut wc: WNDCLASSW = zeroed();
         wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = hinst;
+        wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
         wc.lpszClassName = class_name.as_ptr();
         RegisterClassW(&wc);
 
@@ -584,6 +601,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                         if let Ok(mut q) = st.queue.lock() {
                             q.clear();
                         }
+                        st.esc_pressed.store(false, Ordering::Relaxed);
                         st.stream_owner.store(client_id, Ordering::Relaxed);
                         st.streaming.store(true, Ordering::Relaxed);
                         post_focus(true);
@@ -635,6 +653,14 @@ fn handle_client(stream: TcpStream, client_id: u64) {
         }
 
         if st.streaming.load(Ordering::Relaxed) && st.stream_owner.load(Ordering::Relaxed) == client_id {
+            if st.esc_pressed.swap(false, Ordering::Relaxed) {
+                st.streaming.store(false, Ordering::Relaxed);
+                st.stream_owner.store(0, Ordering::Relaxed);
+                if !ws_send_text(&mut ws, "{\"type\":\"finish\"}".to_string()) {
+                    break;
+                }
+                continue;
+            }
             local_buf.clear();
             if let Ok(mut q) = st.queue.lock() {
                 if !q.is_empty() {
@@ -706,6 +732,7 @@ fn main() {
         device_ver: AtomicU64::new(0),
         next_client_id: AtomicU64::new(0),
         stream_owner: AtomicU64::new(0),
+        esc_pressed: AtomicBool::new(false),
         target_id: Mutex::new(String::new()),
         handle_map: Mutex::new(HashMap::new()),
         queue: Mutex::new(Vec::with_capacity(1024)),
