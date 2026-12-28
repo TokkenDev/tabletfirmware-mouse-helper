@@ -1,11 +1,13 @@
 [package]
 name = "mouse-helper"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 license = "GPL-3.0"
 
 [dependencies]
 tungstenite = "0.24"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Devices_HumanInterfaceDevice",
   "Win32_Foundation",
@@ -19,8 +21,11 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = "z"

@@ -13,34 +13,63 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: mouse-helper.exe
+            asset: mouse-helper.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: mouse-helper
+            asset: mouse-helper-linux
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
-      - run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Generate checksum
-        shell: pwsh
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage binary
+        shell: bash
         run: |
-          $hash = (Get-FileHash target/x86_64-pc-windows-msvc/release/mouse-helper.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  mouse-helper.exe" | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum mouse-helper.exe mouse-helper-linux > SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: target/x86_64-pc-windows-msvc/release/mouse-helper.exe
+          subject-path: |
+            dist/mouse-helper.exe
+            dist/mouse-helper-linux
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/x86_64-pc-windows-msvc/release/mouse-helper.exe
-            SHA256SUMS.txt
-      - name: Upload artifact
+            dist/mouse-helper.exe
+            dist/mouse-helper-linux
+            dist/SHA256SUMS.txt
+      - name: Upload combined artifact
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@v4
         with:
-          name: mouse-helper-windows
-          path: |
-            target/x86_64-pc-windows-msvc/release/mouse-helper.exe
-            SHA256SUMS.txt
+          name: mouse-helper-dist
+          path: dist/*
