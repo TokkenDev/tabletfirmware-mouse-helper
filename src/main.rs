@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::ErrorKind;
 use std::mem::{size_of, zeroed};
@@ -22,7 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    AttachThreadInput, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+    THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
@@ -30,12 +32,16 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, HWND_MESSAGE,
-    MSG, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WNDCLASSW,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetLayeredWindowAttributes, ShowWindow, LWA_ALPHA, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_INPUT,
+    WM_INPUT_DEVICE_CHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const BIND_ADDR: &str = "127.0.0.1:47291";
-const MAX_QUEUE: usize = 65536;
+const MAX_QUEUE: usize = 131072;
+const WM_HELPER_FOCUS: u32 = WM_APP + 1;
+const WM_HELPER_UNFOCUS: u32 = WM_APP + 2;
 
 struct MouseDevice {
     id: String,
@@ -54,10 +60,13 @@ struct SharedState {
     qpc_freq: i64,
     qpc_start: i64,
     streaming: AtomicBool,
-    target_handle: AtomicUsize,
+    input_hwnd: AtomicUsize,
+    prev_fg: AtomicUsize,
     last_active_handle: AtomicUsize,
     device_ver: AtomicU64,
     client_gen: AtomicU64,
+    target_id: Mutex<String>,
+    handle_map: Mutex<HashMap<usize, String>>,
     queue: Mutex<Vec<Sample>>,
 }
 
@@ -158,12 +167,17 @@ fn query_hid_info(path_wide: &[u16]) -> (String, u16, u16) {
 }
 
 fn enumerate_mice() -> Vec<MouseDevice> {
-    let mut out = Vec::new();
+    let mut out: Vec<MouseDevice> = Vec::new();
+    let mut map: HashMap<usize, String> = HashMap::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
     let mut count = 0u32;
     let item_size = size_of::<RAWINPUTDEVICELIST>() as u32;
 
     unsafe {
         if GetRawInputDeviceList(null_mut(), &mut count, item_size) == u32::MAX || count == 0 {
+            if let Ok(mut hm) = state().handle_map.lock() {
+                *hm = map;
+            }
             return out;
         }
         let mut list = vec![zeroed::<RAWINPUTDEVICELIST>(); count as usize];
@@ -216,13 +230,27 @@ fn enumerate_mice() -> Vec<MouseDevice> {
                 }
             }
 
-            out.push(MouseDevice {
-                id: format!("{:x}", hdev as usize),
-                name,
-                vid,
-                pid,
-            });
+            let id = if vid != 0 || pid != 0 {
+                format!("vp:{:04x}:{:04x}", vid, pid)
+            } else {
+                format!("h:{:x}", hdev as usize)
+            };
+
+            map.insert(hdev as usize, id.clone());
+
+            if let Some(&idx) = seen.get(&id) {
+                if out[idx].name.starts_with("HID Mouse") && !name.starts_with("HID Mouse") {
+                    out[idx].name = name;
+                }
+            } else {
+                seen.insert(id.clone(), out.len());
+                out.push(MouseDevice { id, name, vid, pid });
+            }
         }
+    }
+
+    if let Ok(mut hm) = state().handle_map.lock() {
+        *hm = map;
     }
 
     out
@@ -235,7 +263,7 @@ fn devices_json(list: &[MouseDevice]) -> String {
             s.push(',');
         }
         s.push_str("{\"id\":\"");
-        s.push_str(&d.id);
+        s.push_str(&escape_json(&d.id));
         s.push_str("\",\"name\":\"");
         s.push_str(&escape_json(&d.name));
         s.push_str("\",\"vid\":");
@@ -263,6 +291,48 @@ fn batch_json(samples: &[Sample]) -> String {
     }
     s.push_str("]}");
     s
+}
+
+unsafe fn force_foreground(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    if fg == hwnd {
+        return;
+    }
+    if !fg.is_null() {
+        state().prev_fg.store(fg as usize, Ordering::Relaxed);
+    }
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.is_null() {
+        GetWindowThreadProcessId(fg, null_mut())
+    } else {
+        0
+    };
+    if fg_tid != 0 && fg_tid != cur_tid {
+        AttachThreadInput(fg_tid, cur_tid, 1);
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if fg_tid != 0 && fg_tid != cur_tid {
+        AttachThreadInput(fg_tid, cur_tid, 0);
+    }
+}
+
+unsafe fn restore_foreground(hwnd: HWND) {
+    ShowWindow(hwnd, SW_HIDE);
+    let prev = state().prev_fg.swap(0, Ordering::Relaxed) as HWND;
+    if !prev.is_null() && prev != hwnd {
+        SetForegroundWindow(prev);
+    }
+}
+
+fn post_focus(active: bool) {
+    let h = state().input_hwnd.load(Ordering::Relaxed) as HWND;
+    if !h.is_null() {
+        unsafe {
+            PostMessageW(h, if active { WM_HELPER_FOCUS } else { WM_HELPER_UNFOCUS }, 0, 0);
+        }
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -306,8 +376,19 @@ unsafe extern "system" fn wnd_proc(
                             let h = raw.header.hDevice as usize;
                             st.last_active_handle.store(h, Ordering::Relaxed);
                             if st.streaming.load(Ordering::Relaxed) {
-                                let target = st.target_handle.load(Ordering::Relaxed);
-                                if target == 0 || target == h {
+                                let matched = {
+                                    let target = st.target_id.lock().ok();
+                                    let map = st.handle_map.lock().ok();
+                                    match (target, map) {
+                                        (Some(t), Some(m)) => {
+                                            t.is_empty()
+                                                || *t == "0"
+                                                || m.get(&h).map(|id| id == &*t).unwrap_or(false)
+                                        }
+                                        _ => true,
+                                    }
+                                };
+                                if matched {
                                     let t_us = (((now - st.qpc_start) as i128 * 1_000_000)
                                         / st.qpc_freq as i128)
                                         as u64;
@@ -328,6 +409,14 @@ unsafe extern "system" fn wnd_proc(
             state().device_ver.fetch_add(1, Ordering::Relaxed);
             0
         }
+        WM_HELPER_FOCUS => {
+            force_foreground(hwnd);
+            0
+        }
+        WM_HELPER_UNFOCUS => {
+            restore_foreground(hwnd);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -346,15 +435,15 @@ fn spawn_input_thread() {
         RegisterClassW(&wc);
 
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name.as_ptr(),
             class_name.as_ptr(),
+            WS_POPUP,
             0,
             0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
+            1,
+            1,
+            null_mut(),
             null_mut(),
             hinst,
             null(),
@@ -362,6 +451,8 @@ fn spawn_input_thread() {
         if hwnd.is_null() {
             return;
         }
+        SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        state().input_hwnd.store(hwnd as usize, Ordering::Relaxed);
 
         let rid = RAWINPUTDEVICE {
             usUsagePage: 0x01,
@@ -419,9 +510,9 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
         return;
     }
 
-    let mut last_active = 0usize;
+    let mut last_active_id = String::new();
     let mut last_active_sent: Option<Instant> = None;
-    let mut local_buf: Vec<Sample> = Vec::with_capacity(256);
+    let mut local_buf: Vec<Sample> = Vec::with_capacity(512);
 
     loop {
         if st.client_gen.load(Ordering::Relaxed) != my_gen {
@@ -437,14 +528,18 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
                         break;
                     }
                 } else if let Some(rest) = cmd.strip_prefix("start:") {
-                    let h = usize::from_str_radix(rest.trim(), 16).unwrap_or(0);
+                    let tid = rest.trim().to_string();
+                    if let Ok(mut t) = st.target_id.lock() {
+                        *t = tid;
+                    }
                     if let Ok(mut q) = st.queue.lock() {
                         q.clear();
                     }
-                    st.target_handle.store(h, Ordering::Relaxed);
                     st.streaming.store(true, Ordering::Relaxed);
+                    post_focus(true);
                 } else if cmd == "stop" {
                     st.streaming.store(false, Ordering::Relaxed);
+                    post_focus(false);
                     if let Ok(mut q) = st.queue.lock() {
                         q.clear();
                     }
@@ -488,12 +583,17 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
             let ready = last_active_sent
                 .map(|t| t.elapsed() >= Duration::from_millis(200))
                 .unwrap_or(true);
-            if act != 0 && act != last_active && ready {
-                last_active = act;
-                last_active_sent = Some(Instant::now());
-                let msg = format!("{{\"type\":\"active\",\"id\":\"{:x}\"}}", act);
-                if ws.send(Message::Text(msg.into())).is_err() {
-                    break;
+            if act != 0 && ready {
+                let id_opt = st.handle_map.lock().ok().and_then(|m| m.get(&act).cloned());
+                if let Some(id) = id_opt {
+                    if id != last_active_id {
+                        last_active_id = id.clone();
+                        last_active_sent = Some(Instant::now());
+                        let msg = format!("{{\"type\":\"active\",\"id\":\"{}\"}}", escape_json(&id));
+                        if ws.send(Message::Text(msg.into())).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -501,6 +601,7 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
 
     if st.client_gen.load(Ordering::Relaxed) == my_gen {
         st.streaming.store(false, Ordering::Relaxed);
+        post_focus(false);
         if let Ok(mut q) = st.queue.lock() {
             q.clear();
         }
@@ -522,11 +623,14 @@ fn main() {
         qpc_freq: freq,
         qpc_start: start,
         streaming: AtomicBool::new(false),
-        target_handle: AtomicUsize::new(0),
+        input_hwnd: AtomicUsize::new(0),
+        prev_fg: AtomicUsize::new(0),
         last_active_handle: AtomicUsize::new(0),
         device_ver: AtomicU64::new(0),
         client_gen: AtomicU64::new(0),
-        queue: Mutex::new(Vec::with_capacity(512)),
+        target_id: Mutex::new(String::new()),
+        handle_map: Mutex::new(HashMap::new()),
+        queue: Mutex::new(Vec::with_capacity(1024)),
     });
 
     let listener = match TcpListener::bind(BIND_ADDR) {
