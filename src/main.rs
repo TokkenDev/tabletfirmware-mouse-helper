@@ -63,6 +63,9 @@ struct SharedState {
     input_hwnd: AtomicUsize,
     prev_fg: AtomicUsize,
     last_active_handle: AtomicUsize,
+    target_h0: AtomicUsize,
+    target_h1: AtomicUsize,
+    target_any: AtomicBool,
     device_ver: AtomicU64,
     client_gen: AtomicU64,
     target_id: Mutex<String>,
@@ -376,17 +379,12 @@ unsafe extern "system" fn wnd_proc(
                             let h = raw.header.hDevice as usize;
                             st.last_active_handle.store(h, Ordering::Relaxed);
                             if st.streaming.load(Ordering::Relaxed) {
-                                let matched = {
-                                    let target = st.target_id.lock().ok();
-                                    let map = st.handle_map.lock().ok();
-                                    match (target, map) {
-                                        (Some(t), Some(m)) => {
-                                            t.is_empty()
-                                                || *t == "0"
-                                                || m.get(&h).map(|id| id == &*t).unwrap_or(false)
-                                        }
-                                        _ => true,
-                                    }
+                                let matched = if st.target_any.load(Ordering::Relaxed) {
+                                    true
+                                } else {
+                                    let h0 = st.target_h0.load(Ordering::Relaxed);
+                                    let h1 = st.target_h1.load(Ordering::Relaxed);
+                                    h == h0 || (h1 != 0 && h == h1)
                                 };
                                 if matched {
                                     let t_us = (((now - st.qpc_start) as i128 * 1_000_000)
@@ -479,6 +477,47 @@ fn origin_allowed(origin: &str) -> bool {
         || o == "http://127.0.0.1"
 }
 
+fn sync_target_handles(tid: &str) {
+    let st = state();
+    if tid.is_empty() || tid == "0" {
+        st.target_any.store(true, Ordering::Relaxed);
+        st.target_h0.store(0, Ordering::Relaxed);
+        st.target_h1.store(0, Ordering::Relaxed);
+        return;
+    }
+    let mut hs = [0usize; 2];
+    let mut n = 0usize;
+    if let Ok(m) = st.handle_map.lock() {
+        for (&h, id) in m.iter() {
+            if id == tid && n < 2 {
+                hs[n] = h;
+                n += 1;
+            }
+        }
+    }
+    st.target_any.store(false, Ordering::Relaxed);
+    st.target_h0.store(hs[0], Ordering::Relaxed);
+    st.target_h1.store(hs[1], Ordering::Relaxed);
+}
+
+fn ws_send_text(ws: &mut tungstenite::WebSocket<TcpStream>, text: String) -> bool {
+    match ws.send(Message::Text(text.into())) {
+        Ok(()) => true,
+        Err(WsError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
+            for _ in 0..25 {
+                thread::sleep(Duration::from_millis(1));
+                match ws.flush() {
+                    Ok(()) => return true,
+                    Err(WsError::Io(ref e2)) if e2.kind() == ErrorKind::WouldBlock => continue,
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 fn handle_client(stream: TcpStream, my_gen: u64) {
     let _ = stream.set_nodelay(true);
     let ws = accept_hdr(stream, |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
@@ -501,12 +540,12 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
         Err(_) => return,
     };
 
-    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(8)));
+    let _ = ws.get_ref().set_nonblocking(true);
     let st = state();
 
     let mut seen_ver = st.device_ver.load(Ordering::Relaxed);
     let init_list = enumerate_mice();
-    if ws.send(Message::Text(devices_json(&init_list).into())).is_err() {
+    if !ws_send_text(&mut ws, devices_json(&init_list)) {
         return;
     }
 
@@ -519,49 +558,63 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
             let _ = ws.close(None);
             break;
         }
-        match ws.read() {
-            Ok(Message::Text(txt)) => {
-                let cmd = txt.trim();
-                if cmd == "list" {
-                    let list = enumerate_mice();
-                    if ws.send(Message::Text(devices_json(&list).into())).is_err() {
-                        break;
-                    }
-                } else if let Some(rest) = cmd.strip_prefix("start:") {
-                    let tid = rest.trim().to_string();
-                    if let Ok(mut t) = st.target_id.lock() {
-                        *t = tid;
-                    }
-                    if let Ok(mut q) = st.queue.lock() {
-                        q.clear();
-                    }
-                    st.streaming.store(true, Ordering::Relaxed);
-                    post_focus(true);
-                } else if cmd == "stop" {
-                    st.streaming.store(false, Ordering::Relaxed);
-                    post_focus(false);
-                    if let Ok(mut q) = st.queue.lock() {
-                        q.clear();
+        let mut closed = false;
+        loop {
+            match ws.read() {
+                Ok(Message::Text(txt)) => {
+                    let cmd = txt.trim();
+                    if cmd == "list" {
+                        let list = enumerate_mice();
+                        if !ws_send_text(&mut ws, devices_json(&list)) {
+                            closed = true;
+                            break;
+                        }
+                    } else if let Some(rest) = cmd.strip_prefix("start:") {
+                        let tid = rest.trim().to_string();
+                        if let Ok(mut t) = st.target_id.lock() {
+                            *t = tid.clone();
+                        }
+                        sync_target_handles(&tid);
+                        if let Ok(mut q) = st.queue.lock() {
+                            q.clear();
+                        }
+                        st.streaming.store(true, Ordering::Relaxed);
+                        post_focus(true);
+                    } else if cmd == "stop" {
+                        st.streaming.store(false, Ordering::Relaxed);
+                        post_focus(false);
+                        if let Ok(mut q) = st.queue.lock() {
+                            q.clear();
+                        }
                     }
                 }
-            }
-            Ok(Message::Ping(p)) => {
-                if ws.send(Message::Pong(p)).is_err() {
+                Ok(Message::Ping(p)) => {
+                    let _ = ws.send(Message::Pong(p));
+                }
+                Ok(Message::Close(_)) => {
+                    closed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(WsError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    closed = true;
                     break;
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(WsError::Io(ref e))
-                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
-            Err(_) => break,
+        }
+        if closed {
+            break;
         }
 
         let cur_ver = st.device_ver.load(Ordering::Relaxed);
         if cur_ver != seen_ver {
             seen_ver = cur_ver;
             let list = enumerate_mice();
-            if ws.send(Message::Text(devices_json(&list).into())).is_err() {
+            if let Ok(t) = st.target_id.lock() {
+                sync_target_handles(&t);
+            }
+            if !ws_send_text(&mut ws, devices_json(&list)) {
                 break;
             }
         }
@@ -574,7 +627,7 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
                 }
             }
             if !local_buf.is_empty() {
-                if ws.send(Message::Text(batch_json(&local_buf).into())).is_err() {
+                if !ws_send_text(&mut ws, batch_json(&local_buf)) {
                     break;
                 }
             }
@@ -590,13 +643,15 @@ fn handle_client(stream: TcpStream, my_gen: u64) {
                         last_active_id = id.clone();
                         last_active_sent = Some(Instant::now());
                         let msg = format!("{{\"type\":\"active\",\"id\":\"{}\"}}", escape_json(&id));
-                        if ws.send(Message::Text(msg.into())).is_err() {
+                        if !ws_send_text(&mut ws, msg) {
                             break;
                         }
                     }
                 }
             }
         }
+
+        thread::sleep(Duration::from_millis(4));
     }
 
     if st.client_gen.load(Ordering::Relaxed) == my_gen {
@@ -626,6 +681,9 @@ fn main() {
         input_hwnd: AtomicUsize::new(0),
         prev_fg: AtomicUsize::new(0),
         last_active_handle: AtomicUsize::new(0),
+        target_h0: AtomicUsize::new(0),
+        target_h1: AtomicUsize::new(0),
+        target_any: AtomicBool::new(false),
         device_ver: AtomicU64::new(0),
         client_gen: AtomicU64::new(0),
         target_id: Mutex::new(String::new()),
