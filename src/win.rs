@@ -13,30 +13,43 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
-    THREAD_PRIORITY_TIME_CRITICAL,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcessToken,
+    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
     HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_DEVNOTIFY,
     RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
     LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WM_APP, WM_CONTEXTMENU, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNORMAL, WM_APP, WM_CONTEXTMENU, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+extern "C" {
+    fn etw_start(mouse: *mut c_void) -> i32;
+    fn etw_stop();
+    fn etw_pair_simple(user_t: *const i64, n: usize, out_t: *mut i64, qpf: i64) -> i32;
+}
 
 use crate::{parse_hex_tag, state, MouseDevice, Sample};
 
@@ -56,6 +69,7 @@ struct WinState {
     target_h1: AtomicUsize,
     target_any: AtomicBool,
     timer_active: AtomicBool,
+    etw_active: AtomicBool,
 }
 
 static WIN: OnceLock<WinState> = OnceLock::new();
@@ -64,7 +78,52 @@ fn wstate() -> &'static WinState {
     WIN.get().expect("win")
 }
 
-pub fn init() {
+fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn is_elevated() -> bool {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev: TOKEN_ELEVATION = zeroed();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut TOKEN_ELEVATION as *mut c_void,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+fn relaunch_elevated() -> bool {
+    unsafe {
+        let mut exe = [0u16; 1024];
+        let len = GetModuleFileNameW(null_mut(), exe.as_mut_ptr(), exe.len() as u32);
+        if len == 0 || len as usize >= exe.len() {
+            return false;
+        }
+        let verb = wide_str("runas");
+        let params = wide_str("--kernel");
+        let res = ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            params.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+        (res as isize) > 32
+    }
+}
+
+pub fn init(want_kernel: bool) {
     let mut freq = 0i64;
     let mut start = 0i64;
     unsafe {
@@ -87,7 +146,143 @@ pub fn init() {
         target_h1: AtomicUsize::new(0),
         target_any: AtomicBool::new(false),
         timer_active: AtomicBool::new(false),
+        etw_active: AtomicBool::new(false),
     });
+    if want_kernel && is_elevated() {
+        state().kernel_mode.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn on_ready() {
+    let mode_label = if state().kernel_mode.load(Ordering::Relaxed) {
+        "kernel"
+    } else {
+        "userspace"
+    };
+    println!("Helper Ready ({})", mode_label);
+    println!();
+    println!("press 1 for userspace, 2 for kernel");
+    println!("1 - normal mode, no admin needed, might have tiny windows spikes at 4k-8khz");
+    println!("2 - reads usb timestamps straight from kernel, cleanest at 4k-8khz (asks for admin)");
+
+    thread::spawn(|| unsafe {
+        let h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if h_in.is_null() || h_in == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut rec: INPUT_RECORD = zeroed();
+        let mut read = 0u32;
+        loop {
+            if ReadConsoleInputW(h_in, &mut rec, 1, &mut read) == 0 || read == 0 {
+                break;
+            }
+            if rec.EventType != KEY_EVENT as u16 {
+                continue;
+            }
+            let ke = rec.Event.KeyEvent;
+            if ke.bKeyDown == 0 {
+                continue;
+            }
+            let ch = ke.uChar.UnicodeChar;
+            if ch == 49 {
+                if state().kernel_mode.swap(false, Ordering::Relaxed) {
+                    state().device_ver.fetch_add(1, Ordering::Relaxed);
+                    println!("switched to userspace");
+                } else {
+                    println!("already on userspace");
+                }
+            } else if ch == 50 {
+                if is_elevated() {
+                    if !state().kernel_mode.swap(true, Ordering::Relaxed) {
+                        state().device_ver.fetch_add(1, Ordering::Relaxed);
+                        println!("switched to kernel");
+                    } else {
+                        println!("already on kernel");
+                    }
+                } else if relaunch_elevated() {
+                    std::process::exit(0);
+                } else {
+                    println!("uac cancelled, staying on userspace");
+                }
+            }
+        }
+    });
+}
+
+pub fn start_capture() {
+    let ws = wstate();
+    unsafe {
+        etw_stop();
+    }
+    if !state().kernel_mode.load(Ordering::Relaxed) || !is_elevated() {
+        ws.etw_active.store(false, Ordering::Relaxed);
+        return;
+    }
+    let any = ws.target_any.load(Ordering::Relaxed);
+    let h0 = ws.target_h0.load(Ordering::Relaxed);
+    let h1 = ws.target_h1.load(Ordering::Relaxed);
+    let last = state().last_active_handle.load(Ordering::Relaxed);
+    let mut cands = [0usize; 3];
+    let mut n = 0usize;
+    if last != 0 && (any || last == h0 || last == h1) {
+        cands[n] = last;
+        n += 1;
+    }
+    if h0 != 0 && h0 != last {
+        cands[n] = h0;
+        n += 1;
+    }
+    if h1 != 0 && h1 != last && h1 != h0 {
+        cands[n] = h1;
+        n += 1;
+    }
+    let mut started = false;
+    for &h in &cands[..n] {
+        if unsafe { etw_start(h as *mut c_void) } == 0 {
+            started = true;
+            break;
+        }
+    }
+    ws.etw_active.store(started, Ordering::Relaxed);
+}
+
+pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
+    let ws = wstate();
+    if !ws.etw_active.swap(false, Ordering::Relaxed) {
+        return (false, None);
+    }
+    unsafe {
+        etw_stop();
+    }
+    if session_qpc.is_empty() {
+        return (false, None);
+    }
+    let mut out_qpc = vec![0i64; session_qpc.len()];
+    let rc = unsafe {
+        etw_pair_simple(
+            session_qpc.as_ptr(),
+            session_qpc.len(),
+            out_qpc.as_mut_ptr(),
+            ws.qpc_freq,
+        )
+    };
+    if rc != 0 {
+        return (false, None);
+    }
+    let mut out_us = Vec::with_capacity(out_qpc.len());
+    for q in out_qpc {
+        let us = (((q - ws.qpc_start).max(0) as i128 * 1_000_000) / ws.qpc_freq as i128) as u64;
+        out_us.push(us);
+    }
+    (true, Some(out_us))
+}
+
+pub fn cancel_capture() {
+    if wstate().etw_active.swap(false, Ordering::Relaxed) {
+        unsafe {
+            etw_stop();
+        }
+    }
 }
 
 fn wide_to_string(buf: &[u16]) -> String {
@@ -391,7 +586,7 @@ unsafe extern "system" fn wnd_proc(
                                     .clamp(0, 10000) as i32;
                                 let y = (((pt.y - fy) as i64 * 10000) / fh as i64)
                                     .clamp(0, 10000) as i32;
-                                st.ring.push(Sample { t_us, x, y, dx, dy });
+                                st.ring.push(Sample { t_us, qpc: now, x, y, dx, dy });
                             }
                         }
                     }

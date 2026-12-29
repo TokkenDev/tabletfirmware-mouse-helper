@@ -143,7 +143,7 @@ fn probe_evdev(path: &str) -> Result<Option<(String, u16, u16)>, i32> {
     }
 }
 
-pub fn init() {
+pub fn init(_want_kernel: bool) {
     let _ = LINUX.set(LinuxState {
         start_us: AtomicI64::new(-1),
         reset_pos: AtomicBool::new(false),
@@ -151,6 +151,7 @@ pub fn init() {
         target_h1: AtomicUsize::new(0),
         target_any: AtomicBool::new(false),
     });
+    state().kernel_mode.store(true, Ordering::Relaxed);
 
     let mut denied = 0usize;
     let mut opened = 0usize;
@@ -221,6 +222,18 @@ pub fn sync_target_handles(tid: &str) {
     ls.target_h0.store(hs[0], Ordering::Relaxed);
     ls.target_h1.store(hs[1], Ordering::Relaxed);
 }
+
+pub fn on_ready() {
+    println!("Helper Ready (kernel)");
+}
+
+pub fn start_capture() {}
+
+pub fn finish_capture(_session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
+    (true, None)
+}
+
+pub fn cancel_capture() {}
 
 pub fn post_focus(active: bool) {
     if active {
@@ -393,6 +406,7 @@ pub fn spawn_input_thread() {
                             vy = (vy + dy as f64 * 6.2).clamp(200.0, 9800.0);
                             st.ring.push(Sample {
                                 t_us,
+                                qpc: 0,
                                 x: vx.round() as i32,
                                 y: vy.round() as i32,
                                 dx,

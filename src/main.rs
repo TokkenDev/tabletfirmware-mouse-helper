@@ -33,6 +33,7 @@ pub struct MouseDevice {
 #[derive(Clone, Copy, Default)]
 pub struct Sample {
     pub t_us: u64,
+    pub qpc: i64,
     pub x: i32,
     pub y: i32,
     pub dx: i32,
@@ -96,6 +97,7 @@ impl SampleRing {
 
 pub struct SharedState {
     pub streaming: AtomicBool,
+    pub kernel_mode: AtomicBool,
     pub last_active_handle: AtomicUsize,
     pub device_ver: AtomicU64,
     pub next_client_id: AtomicU64,
@@ -142,8 +144,16 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn mode_str() -> &'static str {
+    if state().kernel_mode.load(Ordering::Relaxed) {
+        "kernel"
+    } else {
+        "user"
+    }
+}
+
 fn devices_json(devs: &[MouseDevice]) -> String {
-    let mut s = String::from("{\"type\":\"devices\",\"devices\":[");
+    let mut s = format!("{{\"type\":\"devices\",\"mode\":\"{}\",\"devices\":[", mode_str());
     for (i, d) in devs.iter().enumerate() {
         if i > 0 {
             s.push(',');
@@ -157,6 +167,21 @@ fn devices_json(devs: &[MouseDevice]) -> String {
         s.push_str(",\"pid\":");
         s.push_str(&d.pid.to_string());
         s.push('}');
+    }
+    s.push_str("]}");
+    s
+}
+
+fn refined_json(mode: &str, ts: &[u64]) -> String {
+    let mut s = String::with_capacity(48 + ts.len() * 10);
+    s.push_str("{\"type\":\"refined\",\"mode\":\"");
+    s.push_str(mode);
+    s.push_str("\",\"t\":[");
+    for (i, t) in ts.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&t.to_string());
     }
     s.push_str("]}");
     s
@@ -259,6 +284,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
     let mut last_active_id = String::new();
     let mut last_active_sent: Option<Instant> = None;
     let mut local_buf: Vec<Sample> = Vec::with_capacity(512);
+    let mut session_qpc: Vec<i64> = Vec::with_capacity(65536);
 
     loop {
         let mut closed = false;
@@ -278,11 +304,39 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                             *t = tid.clone();
                         }
                         platform::sync_target_handles(&tid);
+                        session_qpc.clear();
                         st.ring.clear();
                         st.esc_pressed.store(false, Ordering::Relaxed);
+                        platform::start_capture();
                         st.stream_owner.store(client_id, Ordering::Relaxed);
                         st.streaming.store(true, Ordering::Relaxed);
                         platform::post_focus(true);
+                    } else if cmd == "stop_refine" {
+                        if st
+                            .stream_owner
+                            .compare_exchange(client_id, 0, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            st.streaming.store(false, Ordering::Relaxed);
+                            platform::post_focus(false);
+                            st.ring.clear();
+                            let (used_kernel, refined) = platform::finish_capture(&session_qpc);
+                            session_qpc.clear();
+                            let mode = if used_kernel { "kernel" } else { "user" };
+                            let msg = refined_json(mode, refined.as_deref().unwrap_or(&[]));
+                            if !ws_send_text(&mut ws, msg) {
+                                closed = true;
+                                break;
+                            }
+                            let _ = ws.flush();
+                        } else {
+                            let msg = refined_json("user", &[]);
+                            if !ws_send_text(&mut ws, msg) {
+                                closed = true;
+                                break;
+                            }
+                            let _ = ws.flush();
+                        }
                     } else if cmd == "stop" {
                         if st
                             .stream_owner
@@ -292,6 +346,8 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                             st.streaming.store(false, Ordering::Relaxed);
                             platform::post_focus(false);
                             st.ring.clear();
+                            platform::cancel_capture();
+                            session_qpc.clear();
                         }
                     }
                 }
@@ -333,6 +389,8 @@ fn handle_client(stream: TcpStream, client_id: u64) {
             st.streaming.store(false, Ordering::Relaxed);
             st.stream_owner.store(0, Ordering::Relaxed);
             st.ring.clear();
+            platform::cancel_capture();
+            session_qpc.clear();
             if !ws_send_text(&mut ws, "{\"type\":\"finish\"}".to_string()) {
                 break;
             }
@@ -344,6 +402,9 @@ fn handle_client(stream: TcpStream, client_id: u64) {
             local_buf.clear();
             st.ring.drain(&mut local_buf);
             if !local_buf.is_empty() {
+                for p in &local_buf {
+                    session_qpc.push(p.qpc);
+                }
                 if !ws_send_text(&mut ws, batch_json(&local_buf)) {
                     break;
                 }
@@ -388,12 +449,17 @@ fn handle_client(stream: TcpStream, client_id: u64) {
         st.streaming.store(false, Ordering::Relaxed);
         platform::post_focus(false);
         st.ring.clear();
+        platform::cancel_capture();
+        session_qpc.clear();
     }
 }
 
 fn main() {
+    let want_kernel = std::env::args().any(|a| a == "--kernel");
+
     let _ = STATE.set(SharedState {
         streaming: AtomicBool::new(false),
+        kernel_mode: AtomicBool::new(false),
         last_active_handle: AtomicUsize::new(0),
         device_ver: AtomicU64::new(0),
         next_client_id: AtomicU64::new(0),
@@ -404,11 +470,26 @@ fn main() {
         ring: SampleRing::new(),
     });
 
-    platform::init();
+    platform::init(want_kernel);
 
-    let listener = match TcpListener::bind(BIND_ADDR) {
-        Ok(l) => l,
-        Err(_) => {
+    let mut bound = None;
+    let retries = if want_kernel { 25 } else { 1 };
+    for attempt in 0..retries {
+        match TcpListener::bind(BIND_ADDR) {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(_) => {
+                if attempt + 1 < retries {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    let listener = match bound {
+        Some(l) => l,
+        None => {
             println!("Helper already running on {}", BIND_ADDR);
             thread::sleep(Duration::from_secs(3));
             return;
@@ -416,7 +497,7 @@ fn main() {
     };
 
     platform::spawn_input_thread();
-    println!("Helper Ready");
+    platform::on_ready();
 
     for conn in listener.incoming() {
         if let Ok(stream) = conn {
