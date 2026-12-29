@@ -21,6 +21,7 @@ mod linux;
 use linux as platform;
 
 const BIND_ADDR: &str = "127.0.0.1:47291";
+const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_QUEUE: usize = 131072;
 
 pub struct MouseDevice {
@@ -153,7 +154,11 @@ fn mode_str() -> &'static str {
 }
 
 fn devices_json(devs: &[MouseDevice]) -> String {
-    let mut s = format!("{{\"type\":\"devices\",\"mode\":\"{}\",\"devices\":[", mode_str());
+    let mut s = format!(
+        "{{\"type\":\"devices\",\"version\":\"{}\",\"mode\":\"{}\",\"devices\":[",
+        HELPER_VERSION,
+        mode_str()
+    );
     for (i, d) in devs.iter().enumerate() {
         if i > 0 {
             s.push(',');

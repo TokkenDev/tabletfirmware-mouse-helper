@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
@@ -20,7 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
-    GetStdHandle, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
+    FillConsoleOutputAttribute, FillConsoleOutputCharacterW, GetConsoleScreenBufferInfo,
+    GetStdHandle, ReadConsoleInputW, SetConsoleCursorPosition, CONSOLE_SCREEN_BUFFER_INFO, COORD,
+    INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -153,17 +156,51 @@ pub fn init(want_kernel: bool) {
     }
 }
 
-pub fn on_ready() {
+fn clear_console() {
+    let _ = std::io::stdout().flush();
+    unsafe {
+        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h_out.is_null() || h_out == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut csbi: CONSOLE_SCREEN_BUFFER_INFO = zeroed();
+        if GetConsoleScreenBufferInfo(h_out, &mut csbi) == 0 {
+            return;
+        }
+        let rows = (csbi.srWindow.Bottom as i32 + 1)
+            .max(csbi.dwCursorPosition.Y as i32 + 1)
+            .min(csbi.dwSize.Y as i32)
+            .max(1) as u32;
+        let cells = (csbi.dwSize.X as u32).saturating_mul(rows);
+        let origin = COORD { X: 0, Y: 0 };
+        let mut written = 0u32;
+        FillConsoleOutputCharacterW(h_out, ' ' as u16, cells, origin, &mut written);
+        FillConsoleOutputAttribute(h_out, csbi.wAttributes, cells, origin, &mut written);
+        SetConsoleCursorPosition(h_out, origin);
+    }
+}
+
+fn render_status(note: Option<&str>) {
     let mode_label = if state().kernel_mode.load(Ordering::Relaxed) {
         "kernel"
     } else {
         "userspace"
     };
+    clear_console();
     println!("Helper Ready ({})", mode_label);
     println!();
     println!("press 1 for userspace, 2 for kernel");
     println!("1 - normal mode, no admin needed, might have tiny windows spikes at 4k-8khz");
     println!("2 - reads usb timestamps straight from kernel, cleanest at 4k-8khz (asks for admin)");
+    if let Some(msg) = note {
+        println!();
+        println!("{}", msg);
+    }
+    let _ = std::io::stdout().flush();
+}
+
+pub fn on_ready() {
+    render_status(None);
 
     thread::spawn(|| unsafe {
         let h_in = GetStdHandle(STD_INPUT_HANDLE);
@@ -187,22 +224,22 @@ pub fn on_ready() {
             if ch == 49 {
                 if state().kernel_mode.swap(false, Ordering::Relaxed) {
                     state().device_ver.fetch_add(1, Ordering::Relaxed);
-                    println!("switched to userspace");
+                    render_status(Some("switched to userspace"));
                 } else {
-                    println!("already on userspace");
+                    render_status(Some("already on userspace"));
                 }
             } else if ch == 50 {
                 if is_elevated() {
                     if !state().kernel_mode.swap(true, Ordering::Relaxed) {
                         state().device_ver.fetch_add(1, Ordering::Relaxed);
-                        println!("switched to kernel");
+                        render_status(Some("switched to kernel"));
                     } else {
-                        println!("already on kernel");
+                        render_status(Some("already on kernel"));
                     }
                 } else if relaunch_elevated() {
                     std::process::exit(0);
                 } else {
-                    println!("uac cancelled, staying on userspace");
+                    render_status(Some("uac cancelled, staying on userspace"));
                 }
             }
         }
