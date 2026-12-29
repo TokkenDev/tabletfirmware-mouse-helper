@@ -392,6 +392,8 @@ pub fn spawn_input_thread() {
                                         t_us,
                                         x: vx.round() as i32,
                                         y: vy.round() as i32,
+                                        dx,
+                                        dy,
                                     });
                                 }
                             }

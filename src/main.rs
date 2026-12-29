@@ -33,6 +33,8 @@ pub struct Sample {
     pub t_us: u64,
     pub x: i32,
     pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
 }
 
 pub struct SharedState {
@@ -104,7 +106,7 @@ fn devices_json(devs: &[MouseDevice]) -> String {
 }
 
 fn batch_json(samples: &[Sample]) -> String {
-    let mut s = String::with_capacity(24 + samples.len() * 20);
+    let mut s = String::with_capacity(40 + samples.len() * 28);
     s.push_str("{\"type\":\"batch\",\"s\":[");
     for (i, p) in samples.iter().enumerate() {
         if i > 0 {
@@ -115,6 +117,15 @@ fn batch_json(samples: &[Sample]) -> String {
         s.push_str(&p.x.to_string());
         s.push(',');
         s.push_str(&p.y.to_string());
+    }
+    s.push_str("],\"d\":[");
+    for (i, p) in samples.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&p.dx.to_string());
+        s.push(',');
+        s.push_str(&p.dy.to_string());
     }
     s.push_str("]}");
     s

@@ -391,7 +391,7 @@ unsafe extern "system" fn wnd_proc(
                                         .clamp(0, 10000) as i32;
                                     if let Ok(mut q) = st.queue.lock() {
                                         if q.len() < MAX_QUEUE {
-                                            q.push(Sample { t_us, x, y });
+                                            q.push(Sample { t_us, x, y, dx, dy });
                                         }
                                     }
                                 }
