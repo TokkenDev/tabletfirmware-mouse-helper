@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Instant;
 
-use crate::{state, MouseDevice, Sample, MAX_QUEUE};
+use crate::{state, MouseDevice, Sample};
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -22,6 +22,7 @@ const EVIOCGNAME_256: libc::c_ulong = 0x8100_4506;
 const EVIOCGBIT_EV_8: libc::c_ulong = 0x8008_4520;
 const EVIOCGBIT_KEY_96: libc::c_ulong = 0x8060_4521;
 const EVIOCGBIT_REL_8: libc::c_ulong = 0x8008_4522;
+const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -262,6 +263,10 @@ fn open_mouse_fds(devs: &mut Vec<OpenDev>) {
         if let Ok(cpath) = CString::new(path) {
             let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
             if fd >= 0 {
+                let clk: libc::c_int = libc::CLOCK_MONOTONIC;
+                unsafe {
+                    libc::ioctl(fd, EVIOCSCLOCKID, &clk as *const libc::c_int);
+                }
                 devs.push(OpenDev { handle, fd, dx: 0, dy: 0 });
                 changed = true;
             }
@@ -386,17 +391,13 @@ pub fn spawn_input_thread() {
                             let t_us = (abs_us - base).max(0) as u64;
                             vx = (vx + dx as f64 * 3.5).clamp(200.0, 9800.0);
                             vy = (vy + dy as f64 * 6.2).clamp(200.0, 9800.0);
-                            if let Ok(mut q) = st.queue.lock() {
-                                if q.len() < MAX_QUEUE {
-                                    q.push(Sample {
-                                        t_us,
-                                        x: vx.round() as i32,
-                                        y: vy.round() as i32,
-                                        dx,
-                                        dy,
-                                    });
-                                }
-                            }
+                            st.ring.push(Sample {
+                                t_us,
+                                x: vx.round() as i32,
+                                y: vy.round() as i32,
+                                dx,
+                                dy,
+                            });
                         }
                     }
                 }

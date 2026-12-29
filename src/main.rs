@@ -1,3 +1,4 @@
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
@@ -29,12 +30,68 @@ pub struct MouseDevice {
     pub pid: u16,
 }
 
+#[derive(Clone, Copy, Default)]
 pub struct Sample {
     pub t_us: u64,
     pub x: i32,
     pub y: i32,
     pub dx: i32,
     pub dy: i32,
+}
+
+pub struct SampleRing {
+    buf: UnsafeCell<Box<[Sample]>>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    consumer_lock: Mutex<()>,
+}
+
+unsafe impl Sync for SampleRing {}
+
+impl SampleRing {
+    pub fn new() -> Self {
+        Self {
+            buf: UnsafeCell::new(vec![Sample::default(); MAX_QUEUE].into_boxed_slice()),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            consumer_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn push(&self, sample: Sample) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= MAX_QUEUE {
+            return;
+        }
+        unsafe {
+            let ptr = (*self.buf.get()).as_mut_ptr();
+            ptr.add(head & (MAX_QUEUE - 1)).write(sample);
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    pub fn drain(&self, out: &mut Vec<Sample>) {
+        let _guard = self.consumer_lock.lock();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let avail = head.wrapping_sub(tail);
+        if avail == 0 {
+            return;
+        }
+        let ptr = unsafe { (*self.buf.get()).as_ptr() };
+        for i in 0..avail {
+            let s = unsafe { ptr.add(tail.wrapping_add(i) & (MAX_QUEUE - 1)).read() };
+            out.push(s);
+        }
+        self.tail.store(head, Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        let _guard = self.consumer_lock.lock();
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+    }
 }
 
 pub struct SharedState {
@@ -46,7 +103,7 @@ pub struct SharedState {
     pub esc_pressed: AtomicBool,
     pub target_id: Mutex<String>,
     pub handle_map: Mutex<HashMap<usize, String>>,
-    pub queue: Mutex<Vec<Sample>>,
+    pub ring: SampleRing,
 }
 
 static STATE: OnceLock<SharedState> = OnceLock::new();
@@ -221,9 +278,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                             *t = tid.clone();
                         }
                         platform::sync_target_handles(&tid);
-                        if let Ok(mut q) = st.queue.lock() {
-                            q.clear();
-                        }
+                        st.ring.clear();
                         st.esc_pressed.store(false, Ordering::Relaxed);
                         st.stream_owner.store(client_id, Ordering::Relaxed);
                         st.streaming.store(true, Ordering::Relaxed);
@@ -236,9 +291,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                         {
                             st.streaming.store(false, Ordering::Relaxed);
                             platform::post_focus(false);
-                            if let Ok(mut q) = st.queue.lock() {
-                                q.clear();
-                            }
+                            st.ring.clear();
                         }
                     }
                 }
@@ -279,9 +332,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
         {
             st.streaming.store(false, Ordering::Relaxed);
             st.stream_owner.store(0, Ordering::Relaxed);
-            if let Ok(mut q) = st.queue.lock() {
-                q.clear();
-            }
+            st.ring.clear();
             if !ws_send_text(&mut ws, "{\"type\":\"finish\"}".to_string()) {
                 break;
             }
@@ -291,11 +342,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
             && st.stream_owner.load(Ordering::Relaxed) == client_id
         {
             local_buf.clear();
-            if let Ok(mut q) = st.queue.lock() {
-                if !q.is_empty() {
-                    local_buf.append(&mut *q);
-                }
-            }
+            st.ring.drain(&mut local_buf);
             if !local_buf.is_empty() {
                 if !ws_send_text(&mut ws, batch_json(&local_buf)) {
                     break;
@@ -340,9 +387,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
     {
         st.streaming.store(false, Ordering::Relaxed);
         platform::post_focus(false);
-        if let Ok(mut q) = st.queue.lock() {
-            q.clear();
-        }
+        st.ring.clear();
     }
 }
 
@@ -356,7 +401,7 @@ fn main() {
         esc_pressed: AtomicBool::new(false),
         target_id: Mutex::new(String::new()),
         handle_map: Mutex::new(HashMap::new()),
-        queue: Mutex::new(Vec::with_capacity(1024)),
+        ring: SampleRing::new(),
     });
 
     platform::init();

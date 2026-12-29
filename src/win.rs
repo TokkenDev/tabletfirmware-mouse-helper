@@ -12,6 +12,7 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -37,7 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::{parse_hex_tag, state, MouseDevice, Sample, MAX_QUEUE};
+use crate::{parse_hex_tag, state, MouseDevice, Sample};
 
 const WM_HELPER_FOCUS: u32 = WM_APP + 1;
 const WM_HELPER_UNFOCUS: u32 = WM_APP + 2;
@@ -54,6 +55,7 @@ struct WinState {
     target_h0: AtomicUsize,
     target_h1: AtomicUsize,
     target_any: AtomicBool,
+    timer_active: AtomicBool,
 }
 
 static WIN: OnceLock<WinState> = OnceLock::new();
@@ -84,6 +86,7 @@ pub fn init() {
         target_h0: AtomicUsize::new(0),
         target_h1: AtomicUsize::new(0),
         target_any: AtomicBool::new(false),
+        timer_active: AtomicBool::new(false),
     });
 }
 
@@ -265,12 +268,17 @@ pub fn sync_target_handles(tid: &str) {
 }
 
 unsafe fn force_foreground(hwnd: HWND) {
+    let ws = wstate();
+    if !ws.timer_active.swap(true, Ordering::Relaxed) {
+        if timeBeginPeriod(1) != 0 {
+            ws.timer_active.store(false, Ordering::Relaxed);
+        }
+    }
     let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
     let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
-    let ws = wstate();
     let fg = GetForegroundWindow();
     let mut rx = vx;
     let mut ry = vy;
@@ -310,6 +318,9 @@ unsafe fn force_foreground(hwnd: HWND) {
 }
 
 unsafe fn restore_foreground(hwnd: HWND) {
+    if wstate().timer_active.swap(false, Ordering::Relaxed) {
+        timeEndPeriod(1);
+    }
     ShowWindow(hwnd, SW_HIDE);
     let prev = wstate().prev_fg.swap(0, Ordering::Relaxed) as HWND;
     if !prev.is_null() && prev != hwnd {
@@ -339,62 +350,48 @@ unsafe extern "system" fn wnd_proc(
             let st = state();
             let ws = wstate();
 
-            let mut size = 0u32;
+            let mut raw: RAWINPUT = zeroed();
+            let mut size = size_of::<RAWINPUT>() as u32;
             let hdr_size = size_of::<RAWINPUTHEADER>() as u32;
-            GetRawInputData(
+            let got = GetRawInputData(
                 lparam as HRAWINPUT,
                 RID_INPUT,
-                null_mut(),
+                &mut raw as *mut RAWINPUT as *mut c_void,
                 &mut size,
                 hdr_size,
             );
-            if size as usize >= size_of::<RAWINPUTHEADER>() && size <= 512 {
-                let mut raw_buf = [0u64; 64];
-                let got = GetRawInputData(
-                    lparam as HRAWINPUT,
-                    RID_INPUT,
-                    raw_buf.as_mut_ptr() as *mut c_void,
-                    &mut size,
-                    hdr_size,
-                );
-                if got != u32::MAX && got as usize >= size_of::<RAWINPUTHEADER>() {
-                    let raw = &*(raw_buf.as_ptr() as *const RAWINPUT);
-                    if raw.header.dwType == RIM_TYPEMOUSE {
-                        let mouse = raw.data.mouse;
-                        let dx = mouse.lLastX;
-                        let dy = mouse.lLastY;
-                        let is_rel = (mouse.usFlags & 1) == 0;
-                        if is_rel && (dx != 0 || dy != 0) {
-                            let h = raw.header.hDevice as usize;
-                            st.last_active_handle.store(h, Ordering::Relaxed);
-                            if st.streaming.load(Ordering::Relaxed) {
-                                let matched = if ws.target_any.load(Ordering::Relaxed) {
-                                    true
-                                } else {
-                                    let h0 = ws.target_h0.load(Ordering::Relaxed);
-                                    let h1 = ws.target_h1.load(Ordering::Relaxed);
-                                    h == h0 || (h1 != 0 && h == h1)
-                                };
-                                if matched {
-                                    let t_us = (((now - ws.qpc_start) as i128 * 1_000_000)
-                                        / ws.qpc_freq as i128)
-                                        as u64;
-                                    let mut pt: POINT = zeroed();
-                                    GetCursorPos(&mut pt);
-                                    let fx = ws.fg_x.load(Ordering::Relaxed);
-                                    let fy = ws.fg_y.load(Ordering::Relaxed);
-                                    let fw = ws.fg_w.load(Ordering::Relaxed).max(1);
-                                    let fh = ws.fg_h.load(Ordering::Relaxed).max(1);
-                                    let x = (((pt.x - fx) as i64 * 10000) / fw as i64)
-                                        .clamp(0, 10000) as i32;
-                                    let y = (((pt.y - fy) as i64 * 10000) / fh as i64)
-                                        .clamp(0, 10000) as i32;
-                                    if let Ok(mut q) = st.queue.lock() {
-                                        if q.len() < MAX_QUEUE {
-                                            q.push(Sample { t_us, x, y, dx, dy });
-                                        }
-                                    }
-                                }
+            if got != u32::MAX && got as usize >= size_of::<RAWINPUTHEADER>() {
+                if raw.header.dwType == RIM_TYPEMOUSE {
+                    let mouse = raw.data.mouse;
+                    let dx = mouse.lLastX;
+                    let dy = mouse.lLastY;
+                    let is_rel = (mouse.usFlags & 1) == 0;
+                    if is_rel && (dx != 0 || dy != 0) {
+                        let h = raw.header.hDevice as usize;
+                        st.last_active_handle.store(h, Ordering::Relaxed);
+                        if st.streaming.load(Ordering::Relaxed) {
+                            let matched = if ws.target_any.load(Ordering::Relaxed) {
+                                true
+                            } else {
+                                let h0 = ws.target_h0.load(Ordering::Relaxed);
+                                let h1 = ws.target_h1.load(Ordering::Relaxed);
+                                h == h0 || (h1 != 0 && h == h1)
+                            };
+                            if matched {
+                                let t_us = (((now - ws.qpc_start) as i128 * 1_000_000)
+                                    / ws.qpc_freq as i128)
+                                    as u64;
+                                let mut pt: POINT = zeroed();
+                                GetCursorPos(&mut pt);
+                                let fx = ws.fg_x.load(Ordering::Relaxed);
+                                let fy = ws.fg_y.load(Ordering::Relaxed);
+                                let fw = ws.fg_w.load(Ordering::Relaxed).max(1);
+                                let fh = ws.fg_h.load(Ordering::Relaxed).max(1);
+                                let x = (((pt.x - fx) as i64 * 10000) / fw as i64)
+                                    .clamp(0, 10000) as i32;
+                                let y = (((pt.y - fy) as i64 * 10000) / fh as i64)
+                                    .clamp(0, 10000) as i32;
+                                st.ring.push(Sample { t_us, x, y, dx, dy });
                             }
                         }
                     }
