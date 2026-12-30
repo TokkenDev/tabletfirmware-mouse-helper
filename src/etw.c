@@ -422,6 +422,11 @@ static int cmp_event(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
 static int match_span(const struct kev *K, const int64_t *U, size_t *map,
                        size_t k, size_t u, size_t count) {
     for (size_t i = 0; i < count; i++) if (K[k + i].t_cmp > U[u + i]) return 0;
@@ -429,15 +434,16 @@ static int match_span(const struct kev *K, const int64_t *U, size_t *map,
     return 1;
 }
 
-static size_t match_samples(const struct kev *K, size_t nk, const int64_t *U,
-                            size_t nu, size_t *map) {
+static size_t match_samples_shifted(const struct kev *K, size_t nk, const int64_t *U,
+                                    size_t nu, size_t *map, int64_t shift) {
     for (size_t i = 0; i < nu; i++) map[i] = SIZE_MAX;
     size_t next = 0, prev = SIZE_MAX, prev2 = SIZE_MAX;
     size_t ak = 0, au = 0, unmatched = 0;
     size_t first_k = 0, first_u = 0;
     int have_anchor = 0;
     for (size_t u = 0; u < nu; u++) {
-        while (next < nk && K[next].t_cmp <= U[u]) next++;
+        int64_t u_adj = U[u] > shift ? U[u] - shift : 0;
+        while (next < nk && K[next].t_cmp <= u_adj) next++;
         size_t k = next ? next - 1 : SIZE_MAX;
         if (u >= 2 && prev2 != SIZE_MAX && prev == prev2 + 1 && k == prev + 1) {
             size_t bu = u - 1, bk = prev;
@@ -514,14 +520,41 @@ int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf,
     if (!k_count) { ok = -3; goto done; }
     struct kev *K = malloc(k_count * sizeof *K);
     size_t *map = malloc(n * sizeof *map);
-    if (!K || !map) { free(K); free(map); goto done; }
+    size_t *cand = malloc(n * sizeof *cand);
+    if (!K || !map || !cand) { free(K); free(map); free(cand); goto done; }
     size_t nk = 0;
     for (struct kchunk *c = k_head; c; c = c->next)
         for (size_t i = 0; i < c->sz; i++)
             if (c->d[i].device == g_usb && c->d[i].pipe == pipe) K[nk++] = c->d[i];
     if (out_nk) *out_nk = nk;
     qsort(K, nk, sizeof *K, cmp_event);
-    match_samples(K, nk, U, n, map);
+    int64_t dts[512];
+    size_t ndts = 0;
+    int64_t max_dt = qpf / 10;
+    for (size_t i = 1; i < nk && ndts < 512; i++) {
+        int64_t dt = K[i].t_cmp - K[i - 1].t_cmp;
+        if (dt > 0 && dt < max_dt) dts[ndts++] = dt;
+    }
+    int64_t period = 0;
+    if (ndts > 0) {
+        qsort(dts, ndts, sizeof *dts, cmp_i64);
+        period = dts[ndts / 2];
+    }
+    int64_t step = period / 4;
+    size_t phases = step > 0 ? 8 : 1;
+    size_t best_paired = 0;
+    for (size_t i = 0; i < n; i++) map[i] = SIZE_MAX;
+    for (size_t s = 0; s < phases; s++) {
+        match_samples_shifted(K, nk, U, n, cand, (int64_t)s * step);
+        size_t paired = 0;
+        for (size_t i = 0; i < n; i++) if (cand[i] != SIZE_MAX) paired++;
+        if (paired > best_paired) {
+            best_paired = paired;
+            memcpy(map, cand, n * sizeof *map);
+            if (best_paired == n) break;
+        }
+    }
+    free(cand);
     size_t irq = 0;
     size_t cmp = 0;
     int64_t last = 0;

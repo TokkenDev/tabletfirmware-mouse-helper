@@ -241,6 +241,8 @@ pub fn post_focus(active: bool) {
     }
 }
 
+pub fn fill_cursor_positions(_samples: &mut [Sample]) {}
+
 struct OpenDev {
     handle: usize,
     fd: i32,
