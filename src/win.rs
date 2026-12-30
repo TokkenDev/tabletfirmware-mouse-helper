@@ -6,7 +6,6 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetAttributes, HidD_GetManufacturerString, HidD_GetProductString, HIDD_ATTRIBUTES,
@@ -35,19 +34,18 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
     HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_DEVNOTIFY,
-    RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
+    RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-    LoadCursorW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU, WM_INPUT,
-    WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_RBUTTONDOWN, WM_SETCURSOR, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, RegisterClassW, SendMessageW, SetCursorPos, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, ShowCursor, ShowWindow, HWND_TOPMOST, IDC_CROSS,
+    LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU,
+    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 extern "C" {
@@ -75,13 +73,14 @@ const WM_HELPER_UNFOCUS: u32 = WM_APP + 2;
 struct WinState {
     qpc_freq: i64,
     qpc_start: i64,
-    guard_hwnd: AtomicUsize,
-    raw_ready: AtomicBool,
+    input_hwnd: AtomicUsize,
     prev_fg: AtomicUsize,
     fg_x: AtomicI32,
     fg_y: AtomicI32,
     fg_w: AtomicI32,
     fg_h: AtomicI32,
+    cur_x: AtomicI32,
+    cur_y: AtomicI32,
     target_h: [AtomicUsize; 4],
     target_any: AtomicBool,
     etw_handle: AtomicUsize,
@@ -154,13 +153,14 @@ pub fn init(want_kernel: bool) {
     let _ = WIN.set(WinState {
         qpc_freq: freq,
         qpc_start: start,
-        guard_hwnd: AtomicUsize::new(0),
-        raw_ready: AtomicBool::new(false),
+        input_hwnd: AtomicUsize::new(0),
         prev_fg: AtomicUsize::new(0),
         fg_x: AtomicI32::new(0),
         fg_y: AtomicI32::new(0),
         fg_w: AtomicI32::new(1920),
         fg_h: AtomicI32::new(1080),
+        cur_x: AtomicI32::new(0),
+        cur_y: AtomicI32::new(0),
         target_h: [
             AtomicUsize::new(0),
             AtomicUsize::new(0),
@@ -557,6 +557,16 @@ pub fn sync_target_handles(tid: &str) {
     }
 }
 
+unsafe fn register_raw_mouse(hwnd: HWND, flags: u32) {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: flags | RIDEV_DEVNOTIFY,
+        hwndTarget: hwnd,
+    };
+    RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
+}
+
 unsafe fn force_foreground(hwnd: HWND) {
     let ws = wstate();
     if !ws.timer_active.swap(true, Ordering::Relaxed) {
@@ -591,6 +601,11 @@ unsafe fn force_foreground(hwnd: HWND) {
     ws.fg_w.store(rw, Ordering::Relaxed);
     ws.fg_h.store(rh, Ordering::Relaxed);
 
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    ws.cur_x.store(pt.x, Ordering::Relaxed);
+    ws.cur_y.store(pt.y, Ordering::Relaxed);
+
     let cur_tid = GetCurrentThreadId();
     let fg_tid = if !fg.is_null() && fg != hwnd {
         GetWindowThreadProcessId(fg, null_mut())
@@ -608,21 +623,29 @@ unsafe fn force_foreground(hwnd: HWND) {
         AttachThreadInput(fg_tid, cur_tid, 0);
     }
 
-    SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
-    let pin = RECT {
-        left: rx,
-        top: ry,
-        right: rx + rw,
-        bottom: ry + rh,
-    };
-    ClipCursor(&pin);
-    ws.captured.store(true, Ordering::Relaxed);
+    register_raw_mouse(hwnd, RIDEV_NOLEGACY);
+    if !ws.captured.swap(true, Ordering::Relaxed) {
+        let pin = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + 1,
+            bottom: pt.y + 1,
+        };
+        ClipCursor(&pin);
+        ShowCursor(0);
+    }
 }
 
 unsafe fn restore_foreground(hwnd: HWND) {
     let ws = wstate();
+    register_raw_mouse(hwnd, RIDEV_INPUTSINK);
     if ws.captured.swap(false, Ordering::Relaxed) {
         ClipCursor(null());
+        SetCursorPos(
+            ws.cur_x.load(Ordering::Relaxed),
+            ws.cur_y.load(Ordering::Relaxed),
+        );
+        ShowCursor(1);
     }
     power_end();
     if ws.timer_active.swap(false, Ordering::Relaxed) {
@@ -636,7 +659,7 @@ unsafe fn restore_foreground(hwnd: HWND) {
 }
 
 pub fn post_focus(active: bool) {
-    let h = wstate().guard_hwnd.load(Ordering::Acquire) as HWND;
+    let h = wstate().input_hwnd.load(Ordering::Relaxed) as HWND;
     if !h.is_null() {
         unsafe {
             SendMessageW(h, if active { WM_HELPER_FOCUS } else { WM_HELPER_UNFOCUS }, 0, 0);
@@ -644,30 +667,7 @@ pub fn post_focus(active: bool) {
     }
 }
 
-pub fn fill_cursor_positions(samples: &mut [Sample]) {
-    if samples.is_empty() {
-        return;
-    }
-    let ws = wstate();
-    let mut pt: POINT = unsafe { zeroed() };
-    unsafe {
-        GetCursorPos(&mut pt);
-    }
-    let fx = ws.fg_x.load(Ordering::Relaxed);
-    let fy = ws.fg_y.load(Ordering::Relaxed);
-    let fw = ws.fg_w.load(Ordering::Relaxed).max(1);
-    let fh = ws.fg_h.load(Ordering::Relaxed).max(1);
-    let mut cx = pt.x;
-    let mut cy = pt.y;
-    for i in (0..samples.len()).rev() {
-        samples[i].x = (((cx - fx) as i64 * 10000) / fw as i64).clamp(0, 10000) as i32;
-        samples[i].y = (((cy - fy) as i64 * 10000) / fh as i64).clamp(0, 10000) as i32;
-        cx = cx.saturating_sub(samples[i].dx);
-        cy = cy.saturating_sub(samples[i].dy);
-    }
-}
-
-unsafe extern "system" fn raw_wnd_proc(
+unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -715,7 +715,21 @@ unsafe extern "system" fn raw_wnd_proc(
                                 let t_us = (((now - ws.qpc_start) as i128 * 1_000_000)
                                     / ws.qpc_freq as i128)
                                     as u64;
-                                st.ring.push(Sample { t_us, qpc: now, x: 0, y: 0, dx, dy });
+                                let fx = ws.fg_x.load(Ordering::Relaxed);
+                                let fy = ws.fg_y.load(Ordering::Relaxed);
+                                let fw = ws.fg_w.load(Ordering::Relaxed).max(1);
+                                let fh = ws.fg_h.load(Ordering::Relaxed).max(1);
+                                let nx = (ws.cur_x.load(Ordering::Relaxed) + dx)
+                                    .clamp(fx, fx + fw - 1);
+                                let ny = (ws.cur_y.load(Ordering::Relaxed) + dy)
+                                    .clamp(fy, fy + fh - 1);
+                                ws.cur_x.store(nx, Ordering::Relaxed);
+                                ws.cur_y.store(ny, Ordering::Relaxed);
+                                let x = (((nx - fx) as i64 * 10000) / fw as i64)
+                                    .clamp(0, 10000) as i32;
+                                let y = (((ny - fy) as i64 * 10000) / fh as i64)
+                                    .clamp(0, 10000) as i32;
+                                st.ring.push(Sample { t_us, qpc: now, x, y, dx, dy });
                             }
                         }
                     }
@@ -727,20 +741,6 @@ unsafe extern "system" fn raw_wnd_proc(
             state().device_ver.fetch_add(1, Ordering::Relaxed);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe extern "system" fn guard_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => 1,
-        WM_SETCURSOR => 1,
-        WM_MOUSEMOVE => 0,
         WM_HELPER_FOCUS => {
             force_foreground(hwnd);
             0
@@ -769,11 +769,13 @@ unsafe extern "system" fn guard_wnd_proc(
 
 pub fn spawn_input_thread() {
     thread::spawn(|| unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
         let hinst = GetModuleHandleW(null());
-        let class_name: Vec<u16> = "TfwMouseGuard\0".encode_utf16().collect();
+        let class_name: Vec<u16> = "TfwMouseHelper\0".encode_utf16().collect();
 
         let mut wc: WNDCLASSW = zeroed();
-        wc.lpfnWndProc = Some(guard_wnd_proc);
+        wc.lpfnWndProc = Some(wnd_proc);
         wc.hInstance = hinst;
         wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
         wc.lpszClassName = class_name.as_ptr();
@@ -797,66 +799,13 @@ pub fn spawn_input_thread() {
             return;
         }
         SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-        wstate().guard_hwnd.store(hwnd as usize, Ordering::Release);
+        wstate().input_hwnd.store(hwnd as usize, Ordering::Relaxed);
+
+        register_raw_mouse(hwnd, RIDEV_INPUTSINK);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             DispatchMessageW(&msg);
         }
     });
-
-    thread::spawn(|| unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-
-        let hinst = GetModuleHandleW(null());
-        let class_name: Vec<u16> = "TfwMouseRaw\0".encode_utf16().collect();
-
-        let mut wc: WNDCLASSW = zeroed();
-        wc.lpfnWndProc = Some(raw_wnd_proc);
-        wc.hInstance = hinst;
-        wc.lpszClassName = class_name.as_ptr();
-        RegisterClassW(&wc);
-
-        let hwnd_message = (-3isize) as HWND;
-        let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            class_name.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            hwnd_message,
-            null_mut(),
-            hinst,
-            null(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-
-        let rid = RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-            hwndTarget: hwnd,
-        };
-        RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
-        wstate().raw_ready.store(true, Ordering::Release);
-
-        let mut msg: MSG = zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            DispatchMessageW(&msg);
-        }
-    });
-
-    for _ in 0..100 {
-        if wstate().guard_hwnd.load(Ordering::Acquire) != 0
-            && wstate().raw_ready.load(Ordering::Acquire)
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
 }

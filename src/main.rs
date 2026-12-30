@@ -427,11 +427,8 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                         move_buf.push(*p);
                     }
                 }
-                if !move_buf.is_empty() {
-                    platform::fill_cursor_positions(&mut move_buf);
-                    if !ws_send_text(&mut ws, batch_json(&move_buf)) {
-                        break;
-                    }
+                if !move_buf.is_empty() && !ws_send_text(&mut ws, batch_json(&move_buf)) {
+                    break;
                 }
             }
         } else {
