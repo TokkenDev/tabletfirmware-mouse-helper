@@ -469,18 +469,24 @@ static size_t match_samples(const struct kev *K, size_t nk, const int64_t *U,
     return unmatched;
 }
 
-int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf) {
+int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf,
+                    size_t *out_matched, size_t *out_irq, size_t *out_cmp) {
     int ok = -1;
-    if (g_thread || g_session || g_stop_failed || g_capture_failed || !g_usb ||
-        !g_endpoint || !n || !out_t || qpf <= 0) goto done;
+    if (out_matched) *out_matched = 0;
+    if (out_irq) *out_irq = 0;
+    if (out_cmp) *out_cmp = 0;
+    if (g_thread || g_session || g_stop_failed || g_capture_failed || !n || !out_t || qpf <= 0)
+        goto done;
     for (size_t i = 1; i < n; i++) if (U[i] < U[i - 1]) goto done;
+    if (!g_usb || !g_endpoint) { ok = -2; goto done; }
     uint64_t pipe = 0;
     for (size_t i = 0; i < g_npipes; i++) {
         if (g_pipes[i].device != g_usb || g_pipes[i].address != g_endpoint) continue;
-        if (pipe && pipe != g_pipes[i].pipe) goto done;
+        if (pipe && pipe != g_pipes[i].pipe) { ok = -2; goto done; }
         pipe = g_pipes[i].pipe;
     }
-    if (!pipe || !k_count) goto done;
+    if (!pipe) { ok = -2; goto done; }
+    if (!k_count) { ok = -3; goto done; }
     struct kev *K = malloc(k_count * sizeof *K);
     size_t *map = malloc(n * sizeof *map);
     if (!K || !map) { free(K); free(map); goto done; }
@@ -490,7 +496,8 @@ int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf) {
             if (c->d[i].device == g_usb && c->d[i].pipe == pipe) K[nk++] = c->d[i];
     qsort(K, nk, sizeof *K, cmp_event);
     match_samples(K, nk, U, n, map);
-    size_t matched = 0;
+    size_t irq = 0;
+    size_t cmp = 0;
     int64_t last = 0;
     for (size_t i = 0; i < n; i++) {
         int64_t chosen = U[i];
@@ -498,10 +505,10 @@ int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf) {
             const struct kev *e = &K[map[i]];
             if (e->t_int > 0 && e->t_int <= e->t_cmp && e->t_int >= last) {
                 chosen = e->t_int;
-                matched++;
+                irq++;
             } else if (e->t_cmp >= last) {
                 chosen = e->t_cmp;
-                matched++;
+                cmp++;
             }
         }
         out_t[i] = chosen;
@@ -509,7 +516,12 @@ int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf) {
     }
     free(K);
     free(map);
-    if (matched > 0) ok = 0;
+    size_t matched = irq + cmp;
+    if (out_matched) *out_matched = matched;
+    if (out_irq) *out_irq = irq;
+    if (out_cmp) *out_cmp = cmp;
+    if (matched * 2 >= n) ok = 0;
+    else ok = -4;
 done:
     if (!g_thread && !g_session) k_free();
     return ok;

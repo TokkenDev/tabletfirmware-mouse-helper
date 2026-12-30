@@ -1,5 +1,6 @@
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -163,15 +164,14 @@ fn devices_json(devs: &[MouseDevice]) -> String {
         if i > 0 {
             s.push(',');
         }
-        s.push_str("{\"id\":\"");
-        s.push_str(&escape_json(&d.id));
-        s.push_str("\",\"name\":\"");
-        s.push_str(&escape_json(&d.name));
-        s.push_str("\",\"vid\":");
-        s.push_str(&d.vid.to_string());
-        s.push_str(",\"pid\":");
-        s.push_str(&d.pid.to_string());
-        s.push('}');
+        let _ = write!(
+            s,
+            "{{\"id\":\"{}\",\"name\":\"{}\",\"vid\":{},\"pid\":{}}}",
+            escape_json(&d.id),
+            escape_json(&d.name),
+            d.vid,
+            d.pid
+        );
     }
     s.push_str("]}");
     s
@@ -186,7 +186,7 @@ fn refined_json(mode: &str, ts: &[u64]) -> String {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&t.to_string());
+        let _ = write!(s, "{}", t);
     }
     s.push_str("]}");
     s
@@ -199,20 +199,14 @@ fn batch_json(samples: &[Sample]) -> String {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&p.t_us.to_string());
-        s.push(',');
-        s.push_str(&p.x.to_string());
-        s.push(',');
-        s.push_str(&p.y.to_string());
+        let _ = write!(s, "{},{},{}", p.t_us, p.x, p.y);
     }
     s.push_str("],\"d\":[");
     for (i, p) in samples.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&p.dx.to_string());
-        s.push(',');
-        s.push_str(&p.dy.to_string());
+        let _ = write!(s, "{},{}", p.dx, p.dy);
     }
     s.push_str("]}");
     s
@@ -230,7 +224,7 @@ fn origin_allowed(origin: &str) -> bool {
 
 fn ws_send_text(ws: &mut tungstenite::WebSocket<TcpStream>, text: String) -> bool {
     let mut msg = Message::Text(text.into());
-    for _ in 0..40 {
+    for _ in 0..2000 {
         match ws.send(msg) {
             Ok(()) => return true,
             Err(WsError::WriteBufferFull(unsent)) => {
@@ -239,7 +233,7 @@ fn ws_send_text(ws: &mut tungstenite::WebSocket<TcpStream>, text: String) -> boo
                 thread::sleep(Duration::from_millis(1));
             }
             Err(WsError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-                for _ in 0..40 {
+                for _ in 0..2000 {
                     thread::sleep(Duration::from_millis(1));
                     match ws.flush() {
                         Ok(()) => return true,

@@ -51,7 +51,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 extern "C" {
     fn etw_start(mouse: *mut c_void) -> i32;
     fn etw_stop();
-    fn etw_pair_simple(user_t: *const i64, n: usize, out_t: *mut i64, qpf: i64) -> i32;
+    fn etw_pair_simple(
+        user_t: *const i64,
+        n: usize,
+        out_t: *mut i64,
+        qpf: i64,
+        out_matched: *mut usize,
+        out_irq: *mut usize,
+        out_cmp: *mut usize,
+    ) -> i32;
 }
 
 use crate::{parse_hex_tag, state, MouseDevice, Sample};
@@ -68,8 +76,7 @@ struct WinState {
     fg_y: AtomicI32,
     fg_w: AtomicI32,
     fg_h: AtomicI32,
-    target_h0: AtomicUsize,
-    target_h1: AtomicUsize,
+    target_h: [AtomicUsize; 4],
     target_any: AtomicBool,
     timer_active: AtomicBool,
     etw_active: AtomicBool,
@@ -145,8 +152,12 @@ pub fn init(want_kernel: bool) {
         fg_y: AtomicI32::new(0),
         fg_w: AtomicI32::new(1920),
         fg_h: AtomicI32::new(1080),
-        target_h0: AtomicUsize::new(0),
-        target_h1: AtomicUsize::new(0),
+        target_h: [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ],
         target_any: AtomicBool::new(false),
         timer_active: AtomicBool::new(false),
         etw_active: AtomicBool::new(false),
@@ -256,22 +267,22 @@ pub fn start_capture() {
         return;
     }
     let any = ws.target_any.load(Ordering::Relaxed);
-    let h0 = ws.target_h0.load(Ordering::Relaxed);
-    let h1 = ws.target_h1.load(Ordering::Relaxed);
     let last = state().last_active_handle.load(Ordering::Relaxed);
-    let mut cands = [0usize; 3];
+    let mut cands = [0usize; 5];
     let mut n = 0usize;
-    if last != 0 && (any || last == h0 || last == h1) {
+    let in_targets = |h: usize| -> bool {
+        any || ws.target_h.iter().any(|slot| slot.load(Ordering::Relaxed) == h)
+    };
+    if last != 0 && in_targets(last) {
         cands[n] = last;
         n += 1;
     }
-    if h0 != 0 && h0 != last {
-        cands[n] = h0;
-        n += 1;
-    }
-    if h1 != 0 && h1 != last && h1 != h0 {
-        cands[n] = h1;
-        n += 1;
+    for slot in &ws.target_h {
+        let h = slot.load(Ordering::Relaxed);
+        if h != 0 && !cands[..n].contains(&h) && n < cands.len() {
+            cands[n] = h;
+            n += 1;
+        }
     }
     let mut started = false;
     for &h in &cands[..n] {
@@ -295,22 +306,49 @@ pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
         return (false, None);
     }
     let mut out_qpc = vec![0i64; session_qpc.len()];
+    let mut matched = 0usize;
+    let mut irq = 0usize;
+    let mut cmp = 0usize;
     let rc = unsafe {
         etw_pair_simple(
             session_qpc.as_ptr(),
             session_qpc.len(),
             out_qpc.as_mut_ptr(),
             ws.qpc_freq,
+            &mut matched,
+            &mut irq,
+            &mut cmp,
         )
     };
     if rc != 0 {
+        let note = match rc {
+            -2 => "last run: kernel pairing failed (device pipe not found), used userspace".to_string(),
+            -3 => "last run: kernel pairing failed (no usb events), used userspace".to_string(),
+            -4 => format!(
+                "last run: kernel pairing failed (only {}/{} paired), used userspace",
+                matched,
+                session_qpc.len()
+            ),
+            _ => "last run: kernel pairing failed (etw error), used userspace".to_string(),
+        };
+        render_status(Some(&note));
         return (false, None);
     }
     let mut out_us = Vec::with_capacity(out_qpc.len());
+    let half_freq = ws.qpc_freq as i128 / 2;
     for q in out_qpc {
-        let us = (((q - ws.qpc_start).max(0) as i128 * 1_000_000) / ws.qpc_freq as i128) as u64;
+        let us = ((((q - ws.qpc_start).max(0) as i128 * 1_000_000) + half_freq)
+            / ws.qpc_freq as i128) as u64;
         out_us.push(us);
     }
+    let note = format!(
+        "last run: {}/{} kernel paired ({} irq, {} usb)",
+        matched,
+        session_qpc.len(),
+        irq,
+        cmp
+    );
+    render_status(Some(&note));
     (true, Some(out_us))
 }
 
@@ -480,23 +518,25 @@ pub fn sync_target_handles(tid: &str) {
     let ws = wstate();
     if tid.is_empty() || tid == "0" {
         ws.target_any.store(true, Ordering::Relaxed);
-        ws.target_h0.store(0, Ordering::Relaxed);
-        ws.target_h1.store(0, Ordering::Relaxed);
+        for slot in &ws.target_h {
+            slot.store(0, Ordering::Relaxed);
+        }
         return;
     }
-    let mut hs = [0usize; 2];
+    let mut hs = [0usize; 4];
     let mut n = 0usize;
     if let Ok(m) = state().handle_map.lock() {
         for (&h, id) in m.iter() {
-            if id == tid && n < 2 {
+            if id == tid && n < hs.len() {
                 hs[n] = h;
                 n += 1;
             }
         }
     }
     ws.target_any.store(false, Ordering::Relaxed);
-    ws.target_h0.store(hs[0], Ordering::Relaxed);
-    ws.target_h1.store(hs[1], Ordering::Relaxed);
+    for (slot, &h) in ws.target_h.iter().zip(hs.iter()) {
+        slot.store(h, Ordering::Relaxed);
+    }
 }
 
 unsafe fn force_foreground(hwnd: HWND) {
@@ -605,9 +645,9 @@ unsafe extern "system" fn wnd_proc(
                             let matched = if ws.target_any.load(Ordering::Relaxed) {
                                 true
                             } else {
-                                let h0 = ws.target_h0.load(Ordering::Relaxed);
-                                let h1 = ws.target_h1.load(Ordering::Relaxed);
-                                h == h0 || (h1 != 0 && h == h1)
+                                ws.target_h
+                                    .iter()
+                                    .any(|slot| slot.load(Ordering::Relaxed) == h)
                             };
                             if matched {
                                 let t_us = (((now - ws.qpc_start) as i128 * 1_000_000)
