@@ -34,21 +34,23 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
     HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_DEVNOTIFY,
-    RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
+    RIDEV_INPUTSINK, RIDEV_NOLEGACY, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+    BringWindowToTop, ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-    LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, WM_APP, WM_CONTEXTMENU, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowPos, ShowCursor, ShowWindow, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CONTEXTMENU, WM_INPUT,
+    WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 extern "C" {
+    fn power_begin();
+    fn power_end();
     fn etw_start(mouse: *mut c_void) -> i32;
     fn etw_stop();
     fn etw_pair_simple(
@@ -59,6 +61,7 @@ extern "C" {
         out_matched: *mut usize,
         out_irq: *mut usize,
         out_cmp: *mut usize,
+        out_nk: *mut usize,
     ) -> i32;
 }
 
@@ -76,8 +79,12 @@ struct WinState {
     fg_y: AtomicI32,
     fg_w: AtomicI32,
     fg_h: AtomicI32,
+    cur_x: AtomicI32,
+    cur_y: AtomicI32,
     target_h: [AtomicUsize; 4],
     target_any: AtomicBool,
+    etw_handle: AtomicUsize,
+    captured: AtomicBool,
     timer_active: AtomicBool,
     etw_active: AtomicBool,
 }
@@ -152,6 +159,8 @@ pub fn init(want_kernel: bool) {
         fg_y: AtomicI32::new(0),
         fg_w: AtomicI32::new(1920),
         fg_h: AtomicI32::new(1080),
+        cur_x: AtomicI32::new(0),
+        cur_y: AtomicI32::new(0),
         target_h: [
             AtomicUsize::new(0),
             AtomicUsize::new(0),
@@ -159,6 +168,8 @@ pub fn init(want_kernel: bool) {
             AtomicUsize::new(0),
         ],
         target_any: AtomicBool::new(false),
+        etw_handle: AtomicUsize::new(0),
+        captured: AtomicBool::new(false),
         timer_active: AtomicBool::new(false),
         etw_active: AtomicBool::new(false),
     });
@@ -284,18 +295,20 @@ pub fn start_capture() {
             n += 1;
         }
     }
-    let mut started = false;
+    let mut started_handle = 0usize;
     for &h in &cands[..n] {
         if unsafe { etw_start(h as *mut c_void) } == 0 {
-            started = true;
+            started_handle = h;
             break;
         }
     }
-    ws.etw_active.store(started, Ordering::Relaxed);
+    ws.etw_handle.store(started_handle, Ordering::Relaxed);
+    ws.etw_active.store(started_handle != 0, Ordering::Relaxed);
 }
 
 pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
     let ws = wstate();
+    ws.etw_handle.store(0, Ordering::Relaxed);
     if !ws.etw_active.swap(false, Ordering::Relaxed) {
         return (false, None);
     }
@@ -309,6 +322,7 @@ pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
     let mut matched = 0usize;
     let mut irq = 0usize;
     let mut cmp = 0usize;
+    let mut nk = 0usize;
     let rc = unsafe {
         etw_pair_simple(
             session_qpc.as_ptr(),
@@ -318,6 +332,7 @@ pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
             &mut matched,
             &mut irq,
             &mut cmp,
+            &mut nk,
         )
     };
     if rc != 0 {
@@ -325,9 +340,10 @@ pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
             -2 => "last run: kernel pairing failed (device pipe not found), used userspace".to_string(),
             -3 => "last run: kernel pairing failed (no usb events), used userspace".to_string(),
             -4 => format!(
-                "last run: kernel pairing failed (only {}/{} paired), used userspace",
+                "last run: kernel pairing failed (only {}/{} paired, usb={}), used userspace",
                 matched,
-                session_qpc.len()
+                session_qpc.len(),
+                nk
             ),
             _ => "last run: kernel pairing failed (etw error), used userspace".to_string(),
         };
@@ -353,7 +369,9 @@ pub fn finish_capture(session_qpc: &[i64]) -> (bool, Option<Vec<u64>>) {
 }
 
 pub fn cancel_capture() {
-    if wstate().etw_active.swap(false, Ordering::Relaxed) {
+    let ws = wstate();
+    ws.etw_handle.store(0, Ordering::Relaxed);
+    if ws.etw_active.swap(false, Ordering::Relaxed) {
         unsafe {
             etw_stop();
         }
@@ -539,6 +557,16 @@ pub fn sync_target_handles(tid: &str) {
     }
 }
 
+unsafe fn register_raw_mouse(hwnd: HWND, flags: u32) {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: flags | RIDEV_DEVNOTIFY,
+        hwndTarget: hwnd,
+    };
+    RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
+}
+
 unsafe fn force_foreground(hwnd: HWND) {
     let ws = wstate();
     if !ws.timer_active.swap(true, Ordering::Relaxed) {
@@ -546,6 +574,8 @@ unsafe fn force_foreground(hwnd: HWND) {
             ws.timer_active.store(false, Ordering::Relaxed);
         }
     }
+    power_begin();
+
     let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
@@ -571,6 +601,11 @@ unsafe fn force_foreground(hwnd: HWND) {
     ws.fg_w.store(rw, Ordering::Relaxed);
     ws.fg_h.store(rh, Ordering::Relaxed);
 
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    ws.cur_x.store(pt.x, Ordering::Relaxed);
+    ws.cur_y.store(pt.y, Ordering::Relaxed);
+
     let cur_tid = GetCurrentThreadId();
     let fg_tid = if !fg.is_null() && fg != hwnd {
         GetWindowThreadProcessId(fg, null_mut())
@@ -580,21 +615,40 @@ unsafe fn force_foreground(hwnd: HWND) {
     if fg_tid != 0 && fg_tid != cur_tid {
         AttachThreadInput(fg_tid, cur_tid, 1);
     }
-    SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, 1, 1, SWP_SHOWWINDOW);
     ShowWindow(hwnd, SW_SHOW);
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
     if fg_tid != 0 && fg_tid != cur_tid {
         AttachThreadInput(fg_tid, cur_tid, 0);
     }
+
+    register_raw_mouse(hwnd, RIDEV_NOLEGACY);
+    if !ws.captured.swap(true, Ordering::Relaxed) {
+        let pin = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + 1,
+            bottom: pt.y + 1,
+        };
+        ClipCursor(&pin);
+        ShowCursor(0);
+    }
 }
 
 unsafe fn restore_foreground(hwnd: HWND) {
-    if wstate().timer_active.swap(false, Ordering::Relaxed) {
+    let ws = wstate();
+    register_raw_mouse(hwnd, RIDEV_INPUTSINK);
+    if ws.captured.swap(false, Ordering::Relaxed) {
+        ClipCursor(null());
+        ShowCursor(1);
+    }
+    power_end();
+    if ws.timer_active.swap(false, Ordering::Relaxed) {
         timeEndPeriod(1);
     }
     ShowWindow(hwnd, SW_HIDE);
-    let prev = wstate().prev_fg.swap(0, Ordering::Relaxed) as HWND;
+    let prev = ws.prev_fg.swap(0, Ordering::Relaxed) as HWND;
     if !prev.is_null() && prev != hwnd {
         SetForegroundWindow(prev);
     }
@@ -604,7 +658,7 @@ pub fn post_focus(active: bool) {
     let h = wstate().input_hwnd.load(Ordering::Relaxed) as HWND;
     if !h.is_null() {
         unsafe {
-            PostMessageW(h, if active { WM_HELPER_FOCUS } else { WM_HELPER_UNFOCUS }, 0, 0);
+            SendMessageW(h, if active { WM_HELPER_FOCUS } else { WM_HELPER_UNFOCUS }, 0, 0);
         }
     }
 }
@@ -638,11 +692,15 @@ unsafe extern "system" fn wnd_proc(
                     let dx = mouse.lLastX;
                     let dy = mouse.lLastY;
                     let is_rel = (mouse.usFlags & 1) == 0;
-                    if is_rel && (dx != 0 || dy != 0) {
+                    if is_rel {
                         let h = raw.header.hDevice as usize;
-                        st.last_active_handle.store(h, Ordering::Relaxed);
+                        if dx != 0 || dy != 0 {
+                            st.last_active_handle.store(h, Ordering::Relaxed);
+                        }
                         if st.streaming.load(Ordering::Relaxed) {
-                            let matched = if ws.target_any.load(Ordering::Relaxed) {
+                            let matched = if ws.etw_active.load(Ordering::Relaxed) {
+                                h == ws.etw_handle.load(Ordering::Relaxed)
+                            } else if ws.target_any.load(Ordering::Relaxed) {
                                 true
                             } else {
                                 ws.target_h
@@ -653,15 +711,19 @@ unsafe extern "system" fn wnd_proc(
                                 let t_us = (((now - ws.qpc_start) as i128 * 1_000_000)
                                     / ws.qpc_freq as i128)
                                     as u64;
-                                let mut pt: POINT = zeroed();
-                                GetCursorPos(&mut pt);
                                 let fx = ws.fg_x.load(Ordering::Relaxed);
                                 let fy = ws.fg_y.load(Ordering::Relaxed);
                                 let fw = ws.fg_w.load(Ordering::Relaxed).max(1);
                                 let fh = ws.fg_h.load(Ordering::Relaxed).max(1);
-                                let x = (((pt.x - fx) as i64 * 10000) / fw as i64)
+                                let nx = (ws.cur_x.load(Ordering::Relaxed) + dx)
+                                    .clamp(fx, fx + fw - 1);
+                                let ny = (ws.cur_y.load(Ordering::Relaxed) + dy)
+                                    .clamp(fy, fy + fh - 1);
+                                ws.cur_x.store(nx, Ordering::Relaxed);
+                                ws.cur_y.store(ny, Ordering::Relaxed);
+                                let x = (((nx - fx) as i64 * 10000) / fw as i64)
                                     .clamp(0, 10000) as i32;
-                                let y = (((pt.y - fy) as i64 * 10000) / fh as i64)
+                                let y = (((ny - fy) as i64 * 10000) / fh as i64)
                                     .clamp(0, 10000) as i32;
                                 st.ring.push(Sample { t_us, qpc: now, x, y, dx, dy });
                             }
@@ -681,6 +743,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_HELPER_UNFOCUS => {
             restore_foreground(hwnd);
+            0
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) == 0 && wstate().captured.load(Ordering::Relaxed) {
+                restore_foreground(hwnd);
+            }
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_CONTEXTMENU => 0,

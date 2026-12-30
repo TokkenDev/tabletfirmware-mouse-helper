@@ -283,7 +283,9 @@ fn handle_client(stream: TcpStream, client_id: u64) {
     let mut last_active_id = String::new();
     let mut last_active_sent: Option<Instant> = None;
     let mut local_buf: Vec<Sample> = Vec::with_capacity(512);
+    let mut move_buf: Vec<Sample> = Vec::with_capacity(512);
     let mut session_qpc: Vec<i64> = Vec::with_capacity(65536);
+    let mut session_move_idx: Vec<usize> = Vec::with_capacity(65536);
 
     loop {
         let mut closed = false;
@@ -304,12 +306,14 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                         }
                         platform::sync_target_handles(&tid);
                         session_qpc.clear();
+                        session_move_idx.clear();
                         st.ring.clear();
                         st.esc_pressed.store(false, Ordering::Relaxed);
+                        platform::post_focus(true);
                         platform::start_capture();
+                        st.ring.clear();
                         st.stream_owner.store(client_id, Ordering::Relaxed);
                         st.streaming.store(true, Ordering::Relaxed);
-                        platform::post_focus(true);
                     } else if cmd == "stop_refine" {
                         if st
                             .stream_owner
@@ -320,9 +324,20 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                             platform::post_focus(false);
                             st.ring.clear();
                             let (used_kernel, refined) = platform::finish_capture(&session_qpc);
-                            session_qpc.clear();
                             let mode = if used_kernel { "kernel" } else { "user" };
-                            let msg = refined_json(mode, refined.as_deref().unwrap_or(&[]));
+                            let msg = if let Some(all_us) = refined {
+                                let mut move_us = Vec::with_capacity(session_move_idx.len());
+                                for &idx in &session_move_idx {
+                                    if idx < all_us.len() {
+                                        move_us.push(all_us[idx]);
+                                    }
+                                }
+                                refined_json(mode, &move_us)
+                            } else {
+                                refined_json(mode, &[])
+                            };
+                            session_qpc.clear();
+                            session_move_idx.clear();
                             if !ws_send_text(&mut ws, msg) {
                                 closed = true;
                                 break;
@@ -347,6 +362,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
                             st.ring.clear();
                             platform::cancel_capture();
                             session_qpc.clear();
+                            session_move_idx.clear();
                         }
                     }
                 }
@@ -390,6 +406,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
             st.ring.clear();
             platform::cancel_capture();
             session_qpc.clear();
+            session_move_idx.clear();
             if !ws_send_text(&mut ws, "{\"type\":\"finish\"}".to_string()) {
                 break;
             }
@@ -401,10 +418,16 @@ fn handle_client(stream: TcpStream, client_id: u64) {
             local_buf.clear();
             st.ring.drain(&mut local_buf);
             if !local_buf.is_empty() {
+                move_buf.clear();
                 for p in &local_buf {
+                    let qpc_idx = session_qpc.len();
                     session_qpc.push(p.qpc);
+                    if p.dx != 0 || p.dy != 0 {
+                        session_move_idx.push(qpc_idx);
+                        move_buf.push(*p);
+                    }
                 }
-                if !ws_send_text(&mut ws, batch_json(&local_buf)) {
+                if !move_buf.is_empty() && !ws_send_text(&mut ws, batch_json(&move_buf)) {
                     break;
                 }
             }
@@ -450,6 +473,7 @@ fn handle_client(stream: TcpStream, client_id: u64) {
         st.ring.clear();
         platform::cancel_capture();
         session_qpc.clear();
+        session_move_idx.clear();
     }
 }
 

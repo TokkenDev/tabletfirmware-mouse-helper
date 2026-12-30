@@ -29,7 +29,7 @@ static const GUID HUB_GUID =
     {0xac52ad17,0xcc01,0x4f85,{0x8d,0xf5,0x4d,0xce,0x43,0x33,0xc9,0x9b}};
 
 static wchar_t g_name[] = L"TfwMouseHelperKernelTS";
-static HANDLE g_owner, g_thread;
+static HANDLE g_owner, g_thread, g_power_req;
 static TRACEHANDLE g_session = 0;
 static TRACEHANDLE g_consumer = BAD_TRACE_HANDLE;
 static int g_stop_failed, g_capture_failed;
@@ -469,12 +469,37 @@ static size_t match_samples(const struct kev *K, size_t nk, const int64_t *U,
     return unmatched;
 }
 
+void power_begin(void) {
+    if (g_power_req) return;
+    REASON_CONTEXT rc;
+    memset(&rc, 0, sizeof rc);
+    rc.Version = POWER_REQUEST_CONTEXT_VERSION;
+    rc.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    rc.Reason.SimpleReasonString = L"TfwMouseHelper recording";
+    g_power_req = PowerCreateRequest(&rc);
+    if (g_power_req == INVALID_HANDLE_VALUE) {
+        g_power_req = NULL;
+        return;
+    }
+    PowerSetRequest(g_power_req, PowerRequestExecutionRequired);
+    PowerSetRequest(g_power_req, PowerRequestSystemRequired);
+}
+
+void power_end(void) {
+    if (!g_power_req) return;
+    PowerClearRequest(g_power_req, PowerRequestExecutionRequired);
+    PowerClearRequest(g_power_req, PowerRequestSystemRequired);
+    CloseHandle(g_power_req);
+    g_power_req = NULL;
+}
+
 int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf,
-                    size_t *out_matched, size_t *out_irq, size_t *out_cmp) {
+                    size_t *out_matched, size_t *out_irq, size_t *out_cmp, size_t *out_nk) {
     int ok = -1;
     if (out_matched) *out_matched = 0;
     if (out_irq) *out_irq = 0;
     if (out_cmp) *out_cmp = 0;
+    if (out_nk) *out_nk = 0;
     if (g_thread || g_session || g_stop_failed || g_capture_failed || !n || !out_t || qpf <= 0)
         goto done;
     for (size_t i = 1; i < n; i++) if (U[i] < U[i - 1]) goto done;
@@ -494,6 +519,7 @@ int etw_pair_simple(const int64_t *U, size_t n, int64_t *out_t, int64_t qpf,
     for (struct kchunk *c = k_head; c; c = c->next)
         for (size_t i = 0; i < c->sz; i++)
             if (c->d[i].device == g_usb && c->d[i].pipe == pipe) K[nk++] = c->d[i];
+    if (out_nk) *out_nk = nk;
     qsort(K, nk, sizeof *K, cmp_event);
     match_samples(K, nk, U, n, map);
     size_t irq = 0;
